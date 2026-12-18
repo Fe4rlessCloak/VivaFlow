@@ -1,0 +1,912 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Prototype — VivaFlow ripple recalculation</title>
+<style>
+  :root {
+    --bg: #f5f6f4;
+    --panel: #ffffff;
+    --ink: #1c1f1d;
+    --muted: #5f6662;
+    --line: #dde2dd;
+    --accent: #0f766e;
+    --accent-soft: #e7f4f1;
+    --warn: #b42318;
+    --warn-soft: #fdecea;
+    --neutral-soft: #eef0ee;
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0;
+    padding: 28px 18px 72px;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font-size: 15px;
+    line-height: 1.45;
+  }
+  main { max-width: 1020px; margin: 0 auto; }
+  header { max-width: 820px; }
+  .proto-tag {
+    display: inline-block;
+    border: 1px solid var(--accent);
+    color: var(--accent);
+    border-radius: 999px;
+    padding: 2px 9px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+  h1 { font-size: 28px; line-height: 1.15; letter-spacing: -0.02em; margin: 12px 0 8px; }
+  h2 { font-size: 18px; margin: 0 0 4px; letter-spacing: -0.01em; }
+  .lede { margin: 0; color: var(--muted); }
+  .lede strong { color: var(--ink); }
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 20px;
+    margin-top: 18px;
+  }
+  .panel-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+  .clock { font-size: 14px; color: var(--muted); }
+  .clock strong { color: var(--ink); font-size: 16px; font-variant-numeric: tabular-nums; }
+  .small-note { font-size: 12.5px; color: var(--muted); margin: 2px 0 0; }
+
+  .policy-picker { display: flex; flex-wrap: wrap; gap: 8px; }
+  .policy-btn {
+    border: 1px solid var(--line);
+    background: #fff;
+    color: var(--ink);
+    border-radius: 9px;
+    padding: 7px 12px;
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .policy-btn:hover { border-color: #b9c2bc; }
+  .policy-btn.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+  .policy-blurb { font-size: 13.5px; color: var(--muted); margin: 10px 0 0; }
+
+  .message {
+    margin: 12px 0 0;
+    padding: 10px 12px;
+    border-radius: 9px;
+    background: var(--neutral-soft);
+    font-size: 13.5px;
+  }
+  .message.success { background: var(--accent-soft); color: #0b5a54; }
+  .message.error { background: var(--warn-soft); color: var(--warn); font-weight: 600; }
+
+  .finish-bar {
+    margin-top: 12px;
+    padding: 12px 14px;
+    border: 1px solid var(--accent);
+    background: var(--accent-soft);
+    border-radius: 11px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .finish-bar[hidden] { display: none; }
+  .finish-bar .finish-label { font-weight: 700; font-size: 13.5px; margin-right: 4px; }
+
+  .global-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+
+  .btn {
+    border: 1px solid var(--line);
+    background: #fff;
+    color: var(--ink);
+    border-radius: 8px;
+    padding: 7px 11px;
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .btn:hover:not(:disabled) { border-color: #b9c2bc; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn.primary:hover:not(:disabled) { background: #0b655e; border-color: #0b655e; }
+  .btn.soft { background: var(--accent-soft); border-color: #b7ded8; color: var(--accent); }
+  .btn.small { padding: 5px 9px; font-size: 12.5px; border-radius: 7px; }
+  .btn.danger { color: var(--warn); border-color: #f0b8b2; background: #fff; }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+  .queue { display: flex; flex-direction: column; gap: 10px; margin-top: 14px; }
+  .slot-card {
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 12px 14px;
+    background: #fff;
+  }
+  .slot-card.is-active { border-color: #9fd3cc; box-shadow: inset 3px 0 0 var(--accent); }
+  .slot-card.is-done { background: #fafbfa; }
+  .slot-card.is-absent { background: #fffafa; border-color: #f2c9c4; }
+  .slot-top { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center; }
+  .slot-main { flex: 1 1 165px; min-width: 150px; }
+  .slot-name { font-weight: 700; font-size: 15.5px; }
+  .slot-pos { color: var(--muted); font-weight: 500; margin-right: 4px; }
+  .slot-booked { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
+  .status-pill {
+    display: inline-block;
+    margin-top: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    background: var(--neutral-soft);
+    color: var(--muted);
+  }
+  .status-pill.checked-in, .status-pill.in-progress { background: var(--accent-soft); color: var(--accent); }
+  .status-pill.completed { background: #e8ece8; color: #4b5650; }
+  .status-pill.no-show { background: var(--warn-soft); color: var(--warn); }
+
+  .eta-strip { flex: 1.6 1 300px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+  .eta-chip {
+    border: 1px solid var(--line);
+    background: #fafbfa;
+    border-radius: 8px;
+    padding: 6px 8px;
+    min-width: 0;
+  }
+  .eta-chip.active { border-color: var(--accent); background: var(--accent-soft); }
+  .eta-label { display: block; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .eta-time { display: block; font-size: 14px; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .eta-chip.active .eta-label { color: var(--accent); }
+  .eta-chip.active .eta-time { color: #0b4f4a; }
+
+  .slot-actions { flex: 0 0 auto; display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+  .slot-note { margin-top: 8px; font-size: 12.5px; color: var(--muted); }
+  .slot-card.is-absent .slot-note { color: var(--warn); }
+
+  .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .tab {
+    border: 1px solid var(--line);
+    background: #fff;
+    color: var(--ink);
+    border-radius: 9px;
+    padding: 7px 11px;
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .tab:hover { border-color: #b9c2bc; }
+  .tab.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+  .scenario-box { margin-top: 12px; padding: 16px; border: 1px solid var(--line); border-radius: 12px; background: #fafbfa; }
+  .scenario-desc { margin: 0; font-size: 14px; }
+  .steps { margin: 12px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 8px; }
+  .step-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .step-num {
+    width: 22px; height: 22px; flex: 0 0 22px; border-radius: 999px;
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 11px; font-weight: 700; background: var(--neutral-soft); color: var(--muted);
+  }
+  .step-row.done .step-num { background: var(--accent-soft); color: var(--accent); }
+  .step-row.current .step-num { background: var(--accent); color: #fff; }
+  .step-btn {
+    border: 1px solid var(--line);
+    background: #fff;
+    color: var(--ink);
+    border-radius: 8px;
+    padding: 7px 11px;
+    font: inherit;
+    font-size: 13.5px;
+    font-weight: 600;
+    text-align: left;
+  }
+  .step-row.current .step-btn { border-color: var(--accent); background: #fff; color: var(--accent); cursor: pointer; }
+  .step-row.current .step-btn:hover { background: var(--accent-soft); }
+  .step-row.done .step-btn, .step-row.upcoming .step-btn { color: var(--muted); border-color: var(--line); background: transparent; }
+  .step-row.done .step-btn { text-decoration: line-through; }
+  .step-btn:disabled { cursor: default; opacity: 0.72; }
+  .watch-box {
+    margin-top: 14px;
+    padding: 8px 12px;
+    border-left: 3px solid var(--accent);
+    background: #fff;
+    border-radius: 0 8px 8px 0;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .watch-box strong { color: var(--ink); }
+  .scenario-done { margin: 12px 0 0; font-size: 13.5px; color: var(--accent); font-weight: 600; }
+  .scenario-footer { margin-top: 12px; display: flex; gap: 8px; flex-wrap: wrap; }
+
+  .legend { margin-top: 14px; font-size: 12.5px; color: var(--muted); }
+  .legend strong { color: var(--ink); }
+  @media (max-width: 640px) {
+    body { padding: 20px 12px 56px; }
+    h1 { font-size: 23px; }
+    .panel { padding: 15px; }
+    .eta-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .slot-actions { justify-content: flex-start; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="proto-tag">Prototype · throwaway logic demo</div>
+    <h1>Which rule should recalculate the queue when a viva runs over?</h1>
+    <p class="lede">
+      When a viva runs over, finishes early, or a student doesn't show up, every waiting student behind them needs a new estimated start time (ETA).
+      This demo pushes one TA lane through awkward cases and shows <strong>three candidate rules side by side</strong>.
+      <strong>The question:</strong> is one deterministic, parameterised rule (Hybrid) enough — or do we need separate switchable policies?
+      Rules assumed from Round 1: 15-minute vivas, a 10-minute buffer after every 3rd viva, 5-minute no-show grace, one re-queue 3 positions back, downstream ETAs never promised earlier than booked unless the student is checked in.
+    </p>
+  </header>
+
+  <section class="panel" aria-labelledby="state-title">
+    <div class="panel-head">
+      <div>
+        <h2 id="state-title">Current lane state</h2>
+        <p class="small-note">One lane, six students. Booked times: 2:00, 2:15, 2:30, 2:55, 3:10, 3:25 PM.</p>
+      </div>
+      <div class="clock">Now: <strong id="clock">2:00 PM</strong></div>
+    </div>
+
+    <div class="policy-picker" role="group" aria-label="Emphasised ripple rule">
+      <button type="button" class="policy-btn" data-policy="fifo">A · Strict FIFO shift</button>
+      <button type="button" class="policy-btn" data-policy="fixed">B · Fixed slots + buffers</button>
+      <button type="button" class="policy-btn" data-policy="hybrid">C · Hybrid (recommended)</button>
+    </div>
+    <p class="policy-blurb" id="policy-blurb"></p>
+
+    <div class="message" id="message" role="status" aria-live="polite"></div>
+
+    <div class="finish-bar" id="finish-bar" hidden>
+      <span class="finish-label" id="finish-label">Viva in progress</span>
+      <button type="button" class="btn small primary" data-finish="15">Finish on time (15 min)</button>
+      <button type="button" class="btn small" data-finish="25">Finish 10 min over (25 min)</button>
+      <button type="button" class="btn small" data-finish="8">Finish 7 min early (8 min)</button>
+    </div>
+
+    <div class="global-actions">
+      <button type="button" class="btn" id="wait-btn">Wait 5 minutes</button>
+      <button type="button" class="btn" id="reset-btn">Reset lane</button>
+    </div>
+
+    <div class="queue" id="queue"></div>
+
+    <p class="legend">
+      <strong>ETA strip on each card:</strong> A = Strict FIFO shift · B = Fixed slots + buffers · C = Hybrid.
+      The highlighted box follows the rule selected above. <strong>Booked</strong> is the original slot time; <strong>ETA</strong> is the live estimate.
+    </p>
+  </section>
+
+  <section class="panel" aria-labelledby="walkthrough-title">
+    <h2 id="walkthrough-title">Guided walkthroughs</h2>
+    <p class="small-note">Pick a scenario — it resets the lane to a known starting point. Click the highlighted step to advance. Flip between rules A, B and C above at any time; every card shows all three ETAs.</p>
+    <div class="tabs" id="scenario-tabs" role="tablist" aria-label="Scenarios"></div>
+    <div id="scenario-panel"></div>
+  </section>
+</main>
+
+<script>
+/* =====================================================================
+   PURE LOGIC MODULE — no DOM, no document, no event handlers.
+   This block could be lifted into the real backend/domain module later.
+   State is a plain object; applyAction(state, action) is pure.
+   ===================================================================== */
+const Ripple = (() => {
+  const CONFIG = Object.freeze({
+    startOfDayMinutes: 14 * 60, // 2:00 PM
+    slotDuration: 15,
+    buffer: 10,
+    bufferEvery: 3,
+    grace: 5,
+    requeueWindow: 3,
+  });
+
+  const NAMES = ['Ayesha', 'Bilal', 'Fatima', 'Hamza', 'Mariam', 'Usman'];
+
+  const POLICIES = Object.freeze({
+    fifo: {
+      key: 'fifo',
+      short: 'A · FIFO',
+      label: 'A · Strict FIFO',
+      blurb: 'No booked-time anchors. An overrun shifts everyone behind it by the same amount; an early finish pulls everyone earlier; scheduled gaps are preserved and move with the chain.',
+    },
+    fixed: {
+      key: 'fixed',
+      short: 'B · Fixed',
+      label: 'B · Fixed + buffers',
+      blurb: 'Each student keeps their booked time as a floor. Small overruns are absorbed by scheduled buffer gaps (here: 10 minutes after every 3rd viva). ETAs never move earlier than booked.',
+    },
+    hybrid: {
+      key: 'hybrid',
+      short: 'C · Hybrid',
+      label: 'C · Hybrid (recommended)',
+      blurb: 'Booked-time floor for students who have not arrived yet, with buffer absorption. Once a student checks in (is present), they can be pulled forward if the lane is free. A no-show gets one bounded re-queue.',
+    },
+  });
+
+  function buildGrid() {
+    const grid = [];
+    for (let i = 0; i < NAMES.length; i++) {
+      if (i === 0) {
+        grid.push(0);
+      } else {
+        const gap = (i % CONFIG.bufferEvery === 0) ? CONFIG.buffer : 0;
+        grid.push(grid[i - 1] + CONFIG.slotDuration + gap);
+      }
+    }
+    return grid;
+  }
+
+  function pad2(n) {
+    return n < 10 ? '0' + n : '' + n;
+  }
+
+  function fmtTime(offsetMinutes) {
+    const total = CONFIG.startOfDayMinutes + offsetMinutes;
+    const hours24 = Math.floor(total / 60) % 24;
+    const mins = total % 60;
+    const suffix = hours24 >= 12 ? 'PM' : 'AM';
+    const hours12 = hours24 % 12 === 0 ? 12 : hours24 % 12;
+    return hours12 + ':' + pad2(mins) + ' ' + suffix;
+  }
+
+  function clone(state) {
+    return JSON.parse(JSON.stringify(state));
+  }
+
+  function createInitialState(policyKey) {
+    const grid = buildGrid();
+    const slots = NAMES.map((name, i) => ({
+      id: name.toLowerCase(),
+      name: name,
+      booked: grid[i],
+      status: 'waiting',
+      actualStart: null,
+      actualEnd: null,
+      checkInAt: null,
+      requeues: 0,
+    }));
+    return {
+      now: 0,
+      policy: POLICIES[policyKey] ? policyKey : 'hybrid',
+      slots: slots,
+      message: 'Lane is idle. Each student shows their booked time as their ETA.',
+      messageKind: 'info',
+    };
+  }
+
+  function findBySlot(state, slotId) {
+    return state.slots.find((s) => s.id === slotId) || null;
+  }
+
+  function fail(state, message) {
+    state.message = message;
+    state.messageKind = 'error';
+    return state;
+  }
+
+  function succeed(state, message) {
+    state.message = message;
+    state.messageKind = 'success';
+    return state;
+  }
+
+  function applyAction(state, action) {
+    const next = clone(state);
+    if (!action) return next;
+
+    if (action.type === 'SET_POLICY') {
+      if (POLICIES[action.policy]) next.policy = action.policy;
+      return next;
+    }
+
+    if (action.type === 'RESET') {
+      return createInitialState(action.policy || state.policy);
+    }
+
+    if (action.type === 'WAIT') {
+      if (next.slots.some((s) => s.status === 'in-progress')) {
+        return fail(next, 'Finish the viva in progress before waiting — otherwise the clock would pass it by.');
+      }
+      const minutes = action.minutes || 5;
+      next.now += minutes;
+      next.message = 'Clock moved to ' + fmtTime(next.now) + '.';
+      next.messageKind = 'info';
+      return next;
+    }
+
+    if (action.type === 'CHECK_IN') {
+      const slot = findBySlot(next, action.slotId);
+      if (!slot) return fail(next, 'Unknown student.');
+      if (slot.status !== 'waiting') return fail(next, slot.name + ' cannot check in right now.');
+      const lateNote = next.now > slot.booked + CONFIG.grace
+        ? ' (after the grace window — late arrival)'
+        : '';
+      slot.status = 'checked-in';
+      slot.checkInAt = next.now;
+      next.message = slot.name + ' checked in at ' + fmtTime(next.now) + lateNote + '.';
+      next.messageKind = 'success';
+      return next;
+    }
+
+    if (action.type === 'START') {
+      const slot = findBySlot(next, action.slotId);
+      if (!slot) return fail(next, 'Unknown student.');
+      if (slot.status !== 'checked-in') {
+        return fail(next, 'Cannot start ' + slot.name + ': student has not checked in. Only present (checked-in) students can be started.');
+      }
+      if (next.slots.some((s) => s.status === 'in-progress')) {
+        return fail(next, 'Finish the current viva before starting another.');
+      }
+      const active = next.slots.filter((s) => s.status === 'waiting' || s.status === 'checked-in');
+      const firstActive = active[0];
+      if (firstActive && firstActive.id !== slot.id) {
+        return fail(next, firstActive.name + ' is still ahead of ' + slot.name + ' in the lane. Mark no-show / re-queue first, or start ' + firstActive.name + '.');
+      }
+      slot.status = 'in-progress';
+      slot.actualStart = next.now;
+      const early = slot.actualStart < slot.booked
+        ? ' (early — booked ' + fmtTime(slot.booked) + ')'
+        : '';
+      next.message = slot.name + "'s viva started at " + fmtTime(next.now) + early + '.';
+      next.messageKind = 'success';
+      return next;
+    }
+
+    if (action.type === 'FINISH') {
+      const slot = findBySlot(next, action.slotId);
+      if (!slot || slot.status !== 'in-progress') {
+        return fail(next, 'No viva is in progress for ' + (slot ? slot.name : 'that student') + '.');
+      }
+      const duration = action.duration;
+      slot.actualEnd = slot.actualStart + duration;
+      slot.status = 'completed';
+      next.now = Math.max(next.now, slot.actualEnd);
+      const diff = duration - CONFIG.slotDuration;
+      let detail;
+      if (diff === 0) detail = 'right on time';
+      else if (diff > 0) detail = 'overrun of ' + diff + ' min';
+      else detail = 'finished ' + (-diff) + ' min early';
+      next.message = slot.name + ' finished at ' + fmtTime(slot.actualEnd) + ' — ' + detail + '. Downstream ETAs recalculated.';
+      next.messageKind = 'success';
+      return next;
+    }
+
+    if (action.type === 'NO_SHOW') {
+      const slot = findBySlot(next, action.slotId);
+      if (!slot) return fail(next, 'Unknown student.');
+      if (slot.status !== 'waiting') {
+        return fail(next, 'Only a student who has not checked in can be marked no-show.');
+      }
+      const idx = next.slots.findIndex((s) => s.id === slot.id);
+      if (slot.requeues === 0) {
+        const target = Math.min(idx + CONFIG.requeueWindow, next.slots.length - 1);
+        if (target > idx) {
+          next.slots.splice(idx, 1);
+          next.slots.splice(target, 0, slot);
+          slot.requeues = 1;
+          const grid = buildGrid();
+          slot.booked = grid[Math.min(target, grid.length - 1)];
+          next.message = slot.name + ' marked no-show at ' + fmtTime(next.now) + '. First miss: re-queued ' + (target - idx) + ' positions back (now in the ' + fmtTime(slot.booked) + ' spot) — one more miss is terminal.';
+          next.messageKind = 'info';
+          return next;
+        }
+      }
+      slot.status = 'no-show';
+      slot.requeues = Math.max(slot.requeues, 1);
+      next.message = slot.name + ' marked no-show again — terminal. They no longer hold a spot in the lane.';
+      next.messageKind = 'info';
+      return next;
+    }
+
+    return next;
+  }
+
+  function projectLane(state, policyKey) {
+    const policy = policyKey || state.policy;
+    const out = [];
+    let prevFinish = null;
+    let prevBooked = null;
+
+    for (let i = 0; i < state.slots.length; i++) {
+      const slot = state.slots[i];
+
+      if (slot.status === 'no-show') {
+        out.push({ slotId: slot.id, eta: null, finish: null, note: 'Terminal no-show' });
+        continue;
+      }
+
+      if (slot.status === 'completed') {
+        out.push({ slotId: slot.id, eta: slot.actualStart, finish: slot.actualEnd, note: 'Completed' });
+        prevFinish = slot.actualEnd;
+        prevBooked = slot.booked;
+        continue;
+      }
+
+      if (slot.status === 'in-progress') {
+        const finish = Math.max(state.now, slot.actualStart + CONFIG.slotDuration);
+        out.push({ slotId: slot.id, eta: slot.actualStart, finish: finish, note: 'In progress' });
+        prevFinish = finish;
+        prevBooked = slot.booked;
+        continue;
+      }
+
+      // waiting or checked-in
+      const gap = prevBooked === null
+        ? 0
+        : Math.max(0, slot.booked - (prevBooked + CONFIG.slotDuration));
+      let eta;
+      let note = '';
+
+      if (policy === 'fifo') {
+        const chain = prevFinish === null ? state.now : prevFinish + gap;
+        eta = Math.max(state.now, chain);
+      } else if (policy === 'fixed') {
+        eta = Math.max(slot.booked, state.now, prevFinish === null ? -Infinity : prevFinish);
+      } else { // hybrid
+        if (slot.status === 'checked-in') {
+          eta = Math.max(state.now, prevFinish === null ? state.now : prevFinish);
+          if (eta < slot.booked) note = 'Pulled early — student is present';
+        } else {
+          eta = Math.max(slot.booked, state.now, prevFinish === null ? -Infinity : prevFinish);
+        }
+      }
+
+      const finish = eta + CONFIG.slotDuration;
+      out.push({ slotId: slot.id, eta: eta, finish: finish, note: note });
+      prevFinish = finish;
+      prevBooked = slot.booked;
+    }
+
+    return out;
+  }
+
+  function projectAll(state) {
+    return {
+      fifo: projectLane(state, 'fifo'),
+      fixed: projectLane(state, 'fixed'),
+      hybrid: projectLane(state, 'hybrid'),
+    };
+  }
+
+  return {
+    CONFIG: CONFIG,
+    POLICIES: POLICIES,
+    NAMES: NAMES,
+    createInitialState: createInitialState,
+    applyAction: applyAction,
+    projectLane: projectLane,
+    projectAll: projectAll,
+    fmtTime: fmtTime,
+  };
+})();
+</script>
+
+<script>
+/* =====================================================================
+   THIN PAGE SHELL — all DOM, buttons and walkthrough wiring live here.
+   ===================================================================== */
+(function () {
+  const SCENARIOS = [
+    {
+      key: 'overrun',
+      title: '1 · A 10-minute overrun',
+      description: "Ayesha's 2:00 PM viva runs 10 minutes over. Watch what happens to the ETAs of the students behind her.",
+      watch: 'After the last step, compare the three columns on each card. Strict FIFO slides Hamza, Mariam and Usman 10 minutes later. Fixed and Hybrid let the 10-minute buffer after Fatima absorb the drift, so those three keep their booked times.',
+      steps: [
+        { label: 'Check in Ayesha', action: { type: 'CHECK_IN', slotId: 'ayesha' } },
+        { label: "Start Ayesha's viva", action: { type: 'START', slotId: 'ayesha' } },
+        { label: 'Finish 10 min over (25 min)', action: { type: 'FINISH', slotId: 'ayesha', duration: 25 } },
+      ],
+    },
+    {
+      key: 'early',
+      title: '2 · Finishes 7 minutes early',
+      description: "Ayesha is done 7 minutes early. Then Bilal — booked at 2:15 PM — checks in.",
+      watch: 'After step 3, Strict FIFO pulls everyone earlier; Fixed never moves earlier than booked; Hybrid keeps Bilal at 2:15 because he has not arrived yet. After step 4, Hybrid pulls present Bilal to 2:08, while Fixed still shows 2:15.',
+      steps: [
+        { label: 'Check in Ayesha', action: { type: 'CHECK_IN', slotId: 'ayesha' } },
+        { label: "Start Ayesha's viva", action: { type: 'START', slotId: 'ayesha' } },
+        { label: 'Finish 7 min early (8 min)', action: { type: 'FINISH', slotId: 'ayesha', duration: 8 } },
+        { label: 'Check in Bilal (present early)', action: { type: 'CHECK_IN', slotId: 'bilal' } },
+      ],
+    },
+    {
+      key: 'noshow',
+      title: '3 · No-show gets one second chance',
+      description: "Ayesha hasn't arrived when her 5-minute grace window ends. Bilal is present.",
+      watch: 'Ayesha is re-queued 3 positions back (now in the 2:55 PM spot) and keeps one more chance; a second miss would be terminal. Bilal is next: Strict FIFO pulls him to 2:05, Hybrid pulls him to 2:05 once he checks in, while Fixed waits for his booked 2:15.',
+      steps: [
+        { label: 'Wait 5 minutes (to 2:05)', action: { type: 'WAIT', minutes: 5 } },
+        { label: 'Mark Ayesha no-show', action: { type: 'NO_SHOW', slotId: 'ayesha' } },
+        { label: 'Check in Bilal', action: { type: 'CHECK_IN', slotId: 'bilal' } },
+        { label: "Start Bilal's viva", action: { type: 'START', slotId: 'bilal' } },
+        { label: 'Finish Bilal on time (15 min)', action: { type: 'FINISH', slotId: 'bilal', duration: 15 } },
+      ],
+    },
+    {
+      key: 'illegal',
+      title: '4 · Try to start an absent student',
+      description: "Bilal has not checked in. Try to start his viva anyway.",
+      watch: 'Blocked under every policy: only a checked-in (present) student can be started, and the lane must reach them first.',
+      steps: [
+        { label: 'Wait 5 minutes (to 2:05)', action: { type: 'WAIT', minutes: 5 } },
+        { label: "Try to start Bilal's viva", action: { type: 'START', slotId: 'bilal' } },
+      ],
+    },
+  ];
+
+  let lane = Ripple.createInitialState('hybrid');
+  let scenarioKey = SCENARIOS[0].key;
+  let stepIndex = 0;
+
+  const el = {
+    clock: document.getElementById('clock'),
+    policyBlurb: document.getElementById('policy-blurb'),
+    message: document.getElementById('message'),
+    finishBar: document.getElementById('finish-bar'),
+    finishLabel: document.getElementById('finish-label'),
+    waitBtn: document.getElementById('wait-btn'),
+    resetBtn: document.getElementById('reset-btn'),
+    queue: document.getElementById('queue'),
+    tabs: document.getElementById('scenario-tabs'),
+    scenarioPanel: document.getElementById('scenario-panel'),
+  };
+
+  function currentScenario() {
+    return SCENARIOS.find((s) => s.key === scenarioKey) || SCENARIOS[0];
+  }
+
+  function startScenario(scenario) {
+    scenarioKey = scenario.key;
+    lane = Ripple.createInitialState(lane.policy);
+    stepIndex = 0;
+    render();
+  }
+
+  function dispatch(action) {
+    lane = Ripple.applyAction(lane, action);
+    render();
+  }
+
+  function runCurrentStep() {
+    const scenario = currentScenario();
+    if (stepIndex >= scenario.steps.length) return;
+    const step = scenario.steps[stepIndex];
+    lane = Ripple.applyAction(lane, step.action);
+    stepIndex += 1;
+    render();
+  }
+
+  function resetLane() {
+    lane = Ripple.createInitialState(lane.policy);
+    stepIndex = 0;
+    render();
+  }
+
+  function statusLabel(slot) {
+    if (slot.status === 'waiting' && slot.requeues > 0) return 'Re-queued';
+    if (slot.status === 'checked-in') return 'Checked in';
+    if (slot.status === 'in-progress') return 'In progress';
+    if (slot.status === 'completed') return 'Completed';
+    if (slot.status === 'no-show') return 'No-show (terminal)';
+    return 'Waiting';
+  }
+
+  function slotNote(slot) {
+    if (slot.status === 'waiting') {
+      if (slot.requeues > 0) return 'Re-queued once — next no-show is terminal. One more chance left.';
+      if (lane.now > slot.booked + Ripple.CONFIG.grace) return 'Grace window has passed — mark no-show if still absent.';
+      return 'Waiting to arrive.';
+    }
+    if (slot.status === 'checked-in') {
+      const late = slot.checkInAt > slot.booked + Ripple.CONFIG.grace
+        ? ' (after grace — late arrival)'
+        : '';
+      return 'Checked in at ' + Ripple.fmtTime(slot.checkInAt) + late + '.';
+    }
+    if (slot.status === 'in-progress') {
+      const early = slot.actualStart < slot.booked
+        ? ' (early — booked ' + Ripple.fmtTime(slot.booked) + ')'
+        : '';
+      return 'Viva started at ' + Ripple.fmtTime(slot.actualStart) + early + '.';
+    }
+    if (slot.status === 'completed') {
+      const diff = (slot.actualEnd - slot.actualStart) - Ripple.CONFIG.slotDuration;
+      let how;
+      if (diff === 0) how = 'on time';
+      else if (diff > 0) how = 'overrun +' + diff + ' min';
+      else how = 'finished ' + (-diff) + ' min early';
+      return 'Completed ' + Ripple.fmtTime(slot.actualStart) + '–' + Ripple.fmtTime(slot.actualEnd) + ' (' + how + ').';
+    }
+    if (slot.status === 'no-show') return 'Terminal no-show — no longer holds a spot in the lane.';
+    return '';
+  }
+
+  function etaChip(short, value, active, title) {
+    const cls = active ? ' active' : '';
+    const t = title ? ' title="' + title + '"' : '';
+    return '<div class="eta-chip' + cls + '"' + t + '>' +
+      '<span class="eta-label">' + short + '</span>' +
+      '<span class="eta-time">' + value + '</span>' +
+      '</div>';
+  }
+
+  function renderQueue(projections) {
+    let html = '';
+    lane.slots.forEach((slot) => {
+      const pA = projections.fifo.find((p) => p.slotId === slot.id);
+      const pB = projections.fixed.find((p) => p.slotId === slot.id);
+      const pC = projections.hybrid.find((p) => p.slotId === slot.id);
+      const valA = pA && pA.eta !== null ? Ripple.fmtTime(pA.eta) : '—';
+      const valB = pB && pB.eta !== null ? Ripple.fmtTime(pB.eta) : '—';
+      const valC = pC && pC.eta !== null ? Ripple.fmtTime(pC.eta) : '—';
+      const titleA = pA && pA.note ? pA.note : '';
+      const titleB = pB && pB.note ? pB.note : '';
+      const titleC = pC && pC.note ? pC.note : '';
+
+      let cardClass = 'slot-card';
+      if (slot.status === 'in-progress' || slot.status === 'checked-in') cardClass += ' is-active';
+      if (slot.status === 'completed') cardClass += ' is-done';
+      if (slot.status === 'no-show') cardClass += ' is-absent';
+
+      const pillClass = slot.status === 'checked-in' ? 'checked-in'
+        : slot.status === 'in-progress' ? 'in-progress'
+        : slot.status === 'completed' ? 'completed'
+        : slot.status === 'no-show' ? 'no-show'
+        : '';
+
+      let actions = '';
+      if (slot.status === 'waiting') {
+        actions += '<button type="button" class="btn small soft" data-act="checkin" data-slot="' + slot.id + '">Check in</button>';
+        actions += '<button type="button" class="btn small danger" data-act="noshow" data-slot="' + slot.id + '">Mark no-show</button>';
+      } else if (slot.status === 'checked-in') {
+        actions += '<button type="button" class="btn small primary" data-act="start" data-slot="' + slot.id + '">Start viva</button>';
+      }
+
+      const note = slotNote(slot);
+      html += '<div class="' + cardClass + '">' +
+        '<div class="slot-top">' +
+          '<div class="slot-main">' +
+            '<div class="slot-name">' + slot.name + '</div>' +
+            '<div class="slot-booked">Booked ' + Ripple.fmtTime(slot.booked) + '</div>' +
+            '<span class="status-pill ' + pillClass + '">' + statusLabel(slot) + '</span>' +
+          '</div>' +
+          '<div class="eta-strip">' +
+            etaChip('A · FIFO', valA, lane.policy === 'fifo', titleA) +
+            etaChip('B · Fixed', valB, lane.policy === 'fixed', titleB) +
+            etaChip('C · Hybrid', valC, lane.policy === 'hybrid', titleC) +
+          '</div>' +
+          '<div class="slot-actions">' + actions + '</div>' +
+        '</div>' +
+        (note ? '<div class="slot-note">' + note + '</div>' : '') +
+      '</div>';
+    });
+    el.queue.innerHTML = html;
+  }
+
+  function renderFinishBar() {
+    const active = lane.slots.find((s) => s.status === 'in-progress');
+    if (!active) {
+      el.finishBar.hidden = true;
+      el.finishLabel.textContent = '';
+      return;
+    }
+    el.finishBar.hidden = false;
+    el.finishLabel.textContent = active.name + "'s viva is in progress — finish it:";
+  }
+
+  function renderScenario() {
+    el.tabs.innerHTML = SCENARIOS.map((s) =>
+      '<button type="button" role="tab" aria-selected="' + (s.key === scenarioKey) + '" class="tab' + (s.key === scenarioKey ? ' active' : '') + '" data-scenario="' + s.key + '">' + s.title + '</button>'
+    ).join('');
+
+    const scenario = currentScenario();
+    const done = stepIndex >= scenario.steps.length;
+
+    let stepsHtml = '<ol class="steps">';
+    scenario.steps.forEach((step, i) => {
+      let stateClass = 'upcoming';
+      if (i < stepIndex) stateClass = 'done';
+      else if (i === stepIndex) stateClass = 'current';
+      const isCurrent = i === stepIndex;
+      const disabled = !isCurrent;
+      stepsHtml += '<li class="step-row ' + stateClass + '">' +
+        '<span class="step-num">' + (i + 1) + '</span>' +
+        '<button type="button" class="step-btn" data-step="' + i + '"' + (disabled ? ' disabled' : '') + '>' +
+          step.label +
+        '</button>' +
+      '</li>';
+    });
+    stepsHtml += '</ol>';
+
+    el.scenarioPanel.innerHTML =
+      '<div class="scenario-box">' +
+        '<p class="scenario-desc">' + scenario.description + '</p>' +
+        stepsHtml +
+        (done ? '<p class="scenario-done">Scenario complete.</p>' : '') +
+        '<div class="watch-box"><strong>What to watch for:</strong> ' + scenario.watch + '</div>' +
+        '<div class="scenario-footer">' +
+          '<button type="button" class="btn small" data-restart="1">Restart scenario</button>' +
+        '</div>' +
+      '</div>';
+  }
+
+  function render() {
+    el.clock.textContent = Ripple.fmtTime(lane.now);
+
+    document.querySelectorAll('.policy-btn').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.policy === lane.policy);
+    });
+    const policy = Ripple.POLICIES[lane.policy];
+    el.policyBlurb.textContent = policy.blurb;
+
+    el.message.textContent = lane.message;
+    el.message.className = 'message ' + (lane.messageKind || 'info');
+
+    el.waitBtn.disabled = lane.slots.some((s) => s.status === 'in-progress');
+
+    renderFinishBar();
+    renderQueue(Ripple.projectAll(lane));
+    renderScenario();
+  }
+
+  // Events — policy picker
+  document.querySelectorAll('.policy-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      dispatch({ type: 'SET_POLICY', policy: btn.dataset.policy });
+    });
+  });
+
+  // Events — global actions
+  el.waitBtn.addEventListener('click', () => dispatch({ type: 'WAIT', minutes: 5 }));
+  el.resetBtn.addEventListener('click', resetLane);
+
+  // Events — finish bar
+  el.finishBar.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-finish]');
+    if (!btn) return;
+    const active = lane.slots.find((s) => s.status === 'in-progress');
+    if (!active) return;
+    dispatch({ type: 'FINISH', slotId: active.id, duration: Number(btn.dataset.finish) });
+  });
+
+  // Events — per-student actions
+  el.queue.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-act]');
+    if (!btn) return;
+    const slotId = btn.dataset.slot;
+    if (btn.dataset.act === 'checkin') dispatch({ type: 'CHECK_IN', slotId: slotId });
+    else if (btn.dataset.act === 'start') dispatch({ type: 'START', slotId: slotId });
+    else if (btn.dataset.act === 'noshow') dispatch({ type: 'NO_SHOW', slotId: slotId });
+  });
+
+  // Events — scenario tabs and steps
+  el.tabs.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-scenario]');
+    if (!btn) return;
+    const scenario = SCENARIOS.find((s) => s.key === btn.dataset.scenario);
+    if (scenario) startScenario(scenario);
+  });
+
+  el.scenarioPanel.addEventListener('click', (e) => {
+    const restart = e.target.closest('button[data-restart]');
+    if (restart) {
+      resetLane();
+      return;
+    }
+    const stepBtn = e.target.closest('button[data-step]');
+    if (!stepBtn) return;
+    if (Number(stepBtn.dataset.step) === stepIndex) runCurrentStep();
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>
