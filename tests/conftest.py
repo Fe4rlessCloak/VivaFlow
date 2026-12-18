@@ -12,7 +12,9 @@ TEST_DATABASE_URL = os.environ.get(
     "postgresql+psycopg://vivaflow:vivaflow@localhost:5432/vivaflow_t2",
 )
 os.environ["DATABASE_URL"] = TEST_DATABASE_URL
-os.environ.setdefault("JWT_SECRET", "test-only-jwt-secret")
+os.environ.setdefault(
+    "JWT_SECRET", "test-only-jwt-secret-that-is-at-least-32-bytes"
+)
 os.environ.setdefault("BCRYPT_ROUNDS", "4")
 
 from alembic import command  # noqa: E402
