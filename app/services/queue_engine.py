@@ -19,6 +19,7 @@ class ProjectionSlot:
     status: str
     actual_start: datetime | None = None
     actual_end: datetime | None = None
+    booked_floor_start: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -102,7 +103,7 @@ def project_lane(
             if next_unresolved_slot_id is None:
                 next_unresolved_slot_id = slot.id
             eta = _latest(
-                slot.scheduled_start,
+                slot.booked_floor_start or slot.scheduled_start,
                 now,
                 cursor,
                 active_break_end,

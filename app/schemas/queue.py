@@ -121,3 +121,23 @@ class StudentLiveViewRead(BaseModel):
     break_status: LiveBreakStatus | None = None
     pending_break_ends_at: datetime | None = None
     slot: StudentLiveSlotRead
+
+
+class QueueOverrideRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str
+
+    @field_validator("reason", mode="before")
+    @classmethod
+    def _strip_reason(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+    @field_validator("reason", mode="after")
+    @classmethod
+    def _require_reason(cls, value: str) -> str:
+        if not value:
+            raise ValueError("reason must be a non-empty string.")
+        return value
