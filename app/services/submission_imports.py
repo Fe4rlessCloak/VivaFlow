@@ -11,20 +11,17 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.core.errors import AppError
 from app.models.evaluation import Evaluation
-from app.models.session import EvaluationSession, Lane, SessionStatus, Slot
+from app.models.session import EvaluationSession, SessionStatus, Slot
 from app.models.submission_import import (
     SubmissionImport,
     SubmissionImportOutcome,
     SubmissionImportRow,
 )
 from app.models.user import Role, User
+from app.services.access import get_staff_session
 from app.services.accounts import normalize_registration_number
 
 EXPECTED_HEADER = ["reg_no", "submitted_at"]
-
-
-def session_not_found() -> AppError:
-    return AppError(404, "session_not_found", "Evaluation session not found.")
 
 
 def submission_import_not_allowed(session: EvaluationSession) -> AppError:
@@ -59,34 +56,6 @@ def submission_import_not_found() -> AppError:
         404,
         "submission_import_not_found",
         "Submission Import not found.",
-    )
-
-
-def _get_authorized_session(
-    db: Session, session_id: int, actor: User
-) -> EvaluationSession:
-    session = db.get(EvaluationSession, session_id)
-    if session is None:
-        raise session_not_found()
-    role = Role(actor.role)
-    if role == Role.INSTRUCTOR:
-        if session.instructor_id != actor.id:
-            raise session_not_found()
-        return session
-    if role == Role.TA:
-        lane_id = db.scalar(
-            select(Lane.id).where(
-                Lane.session_id == session.id,
-                Lane.ta_id == actor.id,
-            )
-        )
-        if lane_id is None:
-            raise session_not_found()
-        return session
-    raise AppError(
-        403,
-        "forbidden",
-        "You do not have permission to perform this action.",
     )
 
 
@@ -308,7 +277,7 @@ def create_submission_import(
     now: datetime,
     commit: bool = True,
 ) -> SubmissionImport:
-    session = _get_authorized_session(db, session_id, actor)
+    session = get_staff_session(db, session_id, actor)
     if session.status not in (
         SessionStatus.OPEN.value,
         SessionStatus.ACTIVE.value,
@@ -361,7 +330,7 @@ def list_submission_imports(
     limit: int = 50,
     offset: int = 0,
 ) -> list[SubmissionImport]:
-    session = _get_authorized_session(db, session_id, actor)
+    session = get_staff_session(db, session_id, actor)
     return list(
         db.scalars(
             select(SubmissionImport)
@@ -381,7 +350,7 @@ def get_submission_import(
     import_id: int,
     actor: User,
 ) -> SubmissionImport:
-    session = _get_authorized_session(db, session_id, actor)
+    session = get_staff_session(db, session_id, actor)
     record = db.scalar(
         select(SubmissionImport)
         .options(selectinload(SubmissionImport.rows))

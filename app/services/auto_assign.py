@@ -5,14 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.errors import AppError
-from app.models.session import (
-    EvaluationSession,
-    Lane,
-    SessionStatus,
-    Slot,
-    SlotStatus,
-)
+from app.models.session import Lane, Slot, SlotStatus
 from app.models.user import Role, User
 from app.schemas.booking import (
     AutoAssignEntryRead,
@@ -20,6 +13,7 @@ from app.schemas.booking import (
     AutoAssignResponse,
     AutoAssignSummary,
 )
+from app.services.access import ensure_session_open, get_staff_session
 from app.services.accounts import normalize_email, normalize_registration_number
 from app.services.bookings import (
     already_booked,
@@ -27,46 +21,6 @@ from app.services.bookings import (
     mark_slot_booked,
     slot_not_available,
 )
-
-
-def _session_not_found() -> AppError:
-    return AppError(404, "session_not_found", "Evaluation session not found.")
-
-
-def _get_authorized_session(
-    db: Session, session_id: int, actor: User
-) -> EvaluationSession:
-    session = db.get(EvaluationSession, session_id)
-    if session is None:
-        raise _session_not_found()
-    if actor.role == Role.INSTRUCTOR.value:
-        if session.instructor_id != actor.id:
-            raise _session_not_found()
-        return session
-    if actor.role == Role.TA.value:
-        lane_id = db.scalar(
-            select(Lane.id).where(
-                Lane.session_id == session.id,
-                Lane.ta_id == actor.id,
-            )
-        )
-        if lane_id is None:
-            raise _session_not_found()
-        return session
-    raise AppError(
-        403,
-        "forbidden",
-        "You do not have permission to perform this action.",
-    )
-
-
-def _ensure_open(session: EvaluationSession) -> None:
-    if session.status != SessionStatus.OPEN.value:
-        raise AppError(
-            409,
-            "session_not_open",
-            "Evaluation Session is not open for booking changes.",
-        )
 
 
 def _lock_free_slots(db: Session, session_id: int) -> list[Slot]:
@@ -113,8 +67,8 @@ def auto_assign(
     rng: random.Random,
     now: datetime,
 ) -> AutoAssignResponse:
-    session = _get_authorized_session(db, session_id, actor)
-    _ensure_open(session)
+    session = get_staff_session(db, session_id, actor)
+    ensure_session_open(session)
 
     booked_student_ids = set(
         db.scalars(

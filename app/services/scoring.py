@@ -5,6 +5,7 @@ to two decimal places. Late Penalty tiers are selected from the Slot's
 Submission Import timestamp against the Session's Submission Deadline.
 """
 
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 
@@ -13,25 +14,27 @@ ZERO = Decimal("0")
 HUNDRED = Decimal("100")
 
 
+@dataclass(frozen=True)
+class WeightedCriterionScore:
+    """One Rubric Criterion's awarded score, maximum, and weight."""
+
+    awarded_score: Decimal
+    max_score: Decimal
+    weight_percent: Decimal
+
+
 def round_score(value: Decimal) -> Decimal:
     return value.quantize(TWO_DECIMAL_PLACES, rounding=ROUND_HALF_UP)
 
 
-def quantize_awarded_score(value: Decimal) -> Decimal:
-    return round_score(value)
-
-
 def compute_weighted_raw_score(
-    scores: list[tuple[Decimal, Decimal, Decimal]],
+    scores: list[WeightedCriterionScore],
 ) -> Decimal:
-    """Compute ``round(sum((awarded / max) * weight), 2)`` out of 100.
-
-    Each tuple is ``(awarded_score, max_score, weight_percent)``.
-    """
+    """Compute ``round(sum((awarded / max) * weight), 2)`` out of 100."""
     total = sum(
         (
-            (awarded / max_score) * weight_percent
-            for awarded, max_score, weight_percent in scores
+            (score.awarded_score / score.max_score) * score.weight_percent
+            for score in scores
         ),
         ZERO,
     )

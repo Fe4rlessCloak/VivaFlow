@@ -16,7 +16,7 @@ class ProjectionSlot:
     id: int
     queue_position: int
     scheduled_start: datetime
-    status: str
+    status: SlotStatus
     actual_start: datetime | None = None
     actual_end: datetime | None = None
     booked_floor_start: datetime | None = None
@@ -76,11 +76,11 @@ def project_lane(
         eta: datetime | None = None
         finish: datetime | None = None
 
-        if status == SlotStatus.OPEN.value:
+        if status == SlotStatus.OPEN:
             eta = slot.scheduled_start
-        elif status == SlotStatus.NO_SHOW.value:
+        elif status == SlotStatus.NO_SHOW:
             eta = None
-        elif status == SlotStatus.COMPLETED.value:
+        elif status == SlotStatus.COMPLETED:
             eta = slot.actual_start or slot.scheduled_start
             if slot.actual_end is not None:
                 finish = slot.actual_end
@@ -89,7 +89,7 @@ def project_lane(
             else:
                 finish = slot.scheduled_start + duration
             cursor = _latest(cursor, finish)
-        elif status == SlotStatus.IN_PROGRESS.value:
+        elif status == SlotStatus.IN_PROGRESS:
             if next_unresolved_slot_id is None:
                 next_unresolved_slot_id = slot.id
             effective_start = slot.actual_start or slot.scheduled_start
@@ -99,7 +99,7 @@ def project_lane(
             if in_progress_slot_id is None:
                 in_progress_slot_id = slot.id
                 in_progress_projected_end = finish
-        elif status == SlotStatus.WAITING.value:
+        elif status == SlotStatus.WAITING:
             if next_unresolved_slot_id is None:
                 next_unresolved_slot_id = slot.id
             eta = _latest(
@@ -111,7 +111,7 @@ def project_lane(
             assert eta is not None
             finish = eta + duration
             cursor = finish
-        elif status == SlotStatus.CHECKED_IN.value:
+        elif status == SlotStatus.CHECKED_IN:
             if next_unresolved_slot_id is None:
                 next_unresolved_slot_id = slot.id
             eta = _latest(now, cursor, active_break_end)
