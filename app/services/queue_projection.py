@@ -18,9 +18,10 @@ from app.models.session import (
 )
 from app.models.user import User
 from app.services.access import (
-    slot_not_booked,
+    ensure_session_active,
     get_session,
     resolve_staff_lane,
+    slot_not_booked,
 )
 from app.services.live_breaks import (
     expire_finished_live_breaks,
@@ -134,6 +135,7 @@ def get_lane_queue(
     session, lane = resolve_staff_lane(
         db, session_id=session_id, lane_id=lane_id, user=user
     )
+    ensure_session_active(session)
     slots = lock_lane_slots(db, lane.id)
     sweep_lane_no_shows(
         db, session=session, lane=lane, slots=slots, now=now
@@ -169,6 +171,7 @@ def get_student_live_view(
     now: datetime,
 ) -> StudentLiveSnapshot:
     session = get_session(db, session_id)
+    ensure_session_active(session)
 
     initial = db.scalar(
         select(Slot).where(

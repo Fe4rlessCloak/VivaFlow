@@ -464,6 +464,110 @@ def test_staff_lane_queue_view_lists_slots_with_identities_and_is_scoped(
     assert_error_envelope(missing_lane, 404, "lane_not_found")
 
 
+def test_live_queue_reads_require_active_session(client, clock) -> None:
+    env = _bootstrap_lane(client, clock)
+    _, student_headers = _register_student(client, "gate-open")
+    _book(client, env["session_id"], env["slots"][0]["id"], student_headers)
+    queue_url = (
+        f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}/queue"
+    )
+    events_url = (
+        f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}/queue-events"
+    )
+    live_url = f"/api/v1/sessions/{env['session_id']}/me/live"
+
+    for url, headers in (
+        (queue_url, env["instructor_headers"]),
+        (queue_url, env["ta_headers"]),
+        (events_url, env["instructor_headers"]),
+        (live_url, student_headers),
+    ):
+        response = client.get(url, headers=headers)
+        assert_error_envelope(response, 409, "session_not_active")
+
+    draft = client.post(
+        "/api/v1/sessions",
+        headers=env["instructor_headers"],
+        json=session_payload(
+            title="Draft queue read",
+            start_time=_iso(_at(0)),
+            end_time=_iso(_at(30)),
+            submission_deadline=_iso(_at(-60)),
+        ),
+    )
+    assert draft.status_code == 201, draft.text
+    draft_lane = client.post(
+        f"/api/v1/sessions/{draft.json()['id']}/lanes",
+        headers=env["instructor_headers"],
+        json={"ta_id": env["ta_id"]},
+    )
+    assert draft_lane.status_code == 201, draft_lane.text
+    draft_queue = client.get(
+        f"/api/v1/sessions/{draft.json()['id']}/lanes/{draft_lane.json()['id']}/queue",
+        headers=env["instructor_headers"],
+    )
+    assert_error_envelope(draft_queue, 409, "session_not_active")
+
+
+def test_completed_session_queue_reads_are_rejected_without_mutating(
+    client, clock
+) -> None:
+    env = _bootstrap_lane(client, clock, end_minutes=15)
+    _, student_headers = _register_student(client, "gate-completed")
+    slot_id = env["slots"][0]["id"]
+    _book(client, env["session_id"], slot_id, student_headers)
+    _activate(client, env["session_id"], env["instructor_headers"], clock)
+    clock.current = _at(1)
+    marked = client.post(
+        f"/api/v1/sessions/{env['session_id']}/slots/{slot_id}/no-show",
+        headers=env["ta_headers"],
+        json={"reason": "Absent"},
+    )
+    assert marked.status_code == 200, marked.text
+    clock.current = _at(2)
+    completed = client.post(
+        f"/api/v1/sessions/{env['session_id']}/complete",
+        headers=env["instructor_headers"],
+    )
+    assert completed.status_code == 200, completed.text
+
+    before_session = client.get(
+        f"/api/v1/sessions/{env['session_id']}",
+        headers=env["instructor_headers"],
+    ).json()
+    before_slot = next(
+        slot for slot in before_session["slots"] if slot["id"] == slot_id
+    )
+    queue_url = (
+        f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}/queue"
+    )
+    events_url = (
+        f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}/queue-events"
+    )
+    live_url = f"/api/v1/sessions/{env['session_id']}/me/live"
+
+    clock.current = _at(30)
+    for url, headers in (
+        (queue_url, env["instructor_headers"]),
+        (events_url, env["ta_headers"]),
+        (live_url, student_headers),
+    ):
+        response = client.get(url, headers=headers)
+        assert_error_envelope(response, 409, "session_not_active")
+
+    after_session = client.get(
+        f"/api/v1/sessions/{env['session_id']}",
+        headers=env["instructor_headers"],
+    ).json()
+    after_slot = next(
+        slot for slot in after_session["slots"] if slot["id"] == slot_id
+    )
+    assert after_session["status"] == "completed"
+    assert after_session["updated_at"] == before_session["updated_at"]
+    assert after_slot["estimated_start"] == before_slot["estimated_start"]
+    assert after_slot["updated_at"] == before_slot["updated_at"]
+
+
 def test_student_live_view_shows_own_position_and_no_peer_data(
     client, clock
 ) -> None:

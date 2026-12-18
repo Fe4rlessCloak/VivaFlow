@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.queue import QueueEvent, QueueEventType
-from app.services.access import resolve_staff_lane
+from app.services.access import ensure_session_active, resolve_staff_lane
 
 
 def record_queue_event(
@@ -47,22 +47,21 @@ def list_queue_events(
     limit: int = 100,
     offset: int = 0,
 ) -> list[QueueEvent]:
-    from app.models.session import SessionStatus
     from app.services.no_show_sweep import sweep_lane_no_shows
     from app.services.queue_projection import lock_lane_slots, recalculate_lane
 
     session, lane = resolve_staff_lane(
         db, session_id=session_id, lane_id=lane_id, user=user
     )
-    if session.status == SessionStatus.ACTIVE.value:
-        slots = lock_lane_slots(db, lane.id)
-        sweep_lane_no_shows(
-            db, session=session, lane=lane, slots=slots, now=now
-        )
-        recalculate_lane(
-            db, session=session, lane=lane, slots=slots, now=now
-        )
-        db.commit()
+    ensure_session_active(session)
+    slots = lock_lane_slots(db, lane.id)
+    sweep_lane_no_shows(
+        db, session=session, lane=lane, slots=slots, now=now
+    )
+    recalculate_lane(
+        db, session=session, lane=lane, slots=slots, now=now
+    )
+    db.commit()
     return list(
         db.scalars(
             select(QueueEvent)
