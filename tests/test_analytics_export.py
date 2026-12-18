@@ -593,3 +593,223 @@ def test_analytics_active_session_reports_progress_duration_scores_per_ta_penalt
             "pending_break_ends_at": None,
         },
     ]
+
+
+def _build_completed_session(client, clock):
+    env = _bootstrap(
+        client,
+        clock,
+        ta_suffixes=["one", "two"],
+        penalty_tiers=[
+            {"min_late_minutes": 1, "penalty_percent": 10},
+            {"min_late_minutes": 30, "penalty_percent": 20},
+        ],
+    )
+    lane_a, lane_b = env["lanes"]
+    students = {
+        "a1": _register_student(client, "a1", full_name="Ayesha Khan"),
+        "a2": _register_student(client, "a2", full_name='Khan, "Ayesha"'),
+        "a3": _register_student(client, "a3"),
+        "b1": _register_student(client, "b1"),
+        "b2": _register_student(client, "b2"),
+    }
+    for index, suffix in enumerate(("a1", "a2", "a3")):
+        _book(
+            client,
+            env["session_id"],
+            lane_a["slots"][index]["id"],
+            students[suffix][1],
+        )
+    for index, suffix in enumerate(("b1", "b2")):
+        _book(
+            client,
+            env["session_id"],
+            lane_b["slots"][index]["id"],
+            students[suffix][1],
+        )
+    _upload_csv(
+        client,
+        env["session_id"],
+        env["instructor_headers"],
+        "reg_no,submitted_at\n"
+        "FA23-BCS-Q13-A1,2026-01-20T09:15:00Z\n"
+        "FA23-BCS-Q13-A2,2026-01-20T08:50:00Z\n"
+        "FA23-BCS-Q13-A3,2026-01-20T09:31:00Z\n"
+        "FA23-BCS-Q13-B1,2026-01-20T09:00:00Z\n"
+        "FA23-BCS-Q13-B2,2026-01-20T09:20:00Z\n",
+    )
+
+    _activate(client, env, clock)
+    _check_in(
+        client, env["session_id"], lane_a["slots"][0]["id"],
+        students["a1"][1], clock, at_minutes=1,
+    )
+    _check_in(
+        client, env["session_id"], lane_b["slots"][0]["id"],
+        students["b1"][1], clock, at_minutes=1,
+    )
+    _start(
+        client, env["session_id"], lane_a["slots"][0]["id"],
+        lane_a["ta_headers"], clock, at_minutes=2,
+    )
+    _start(
+        client, env["session_id"], lane_b["slots"][0]["id"],
+        lane_b["ta_headers"], clock, at_minutes=3,
+    )
+    _check_in(
+        client, env["session_id"], lane_a["slots"][1]["id"],
+        students["a2"][1], clock, at_minutes=16,
+    )
+    _complete(
+        client, env["session_id"], lane_b["slots"][0]["id"],
+        lane_b["ta_headers"], clock, at_minutes=18,
+        criterion_scores=_scores(env, {"Code": 4, "Viva": 7}),
+    )
+    clock.current = _at(19)
+    no_show = client.post(
+        f"/api/v1/sessions/{env['session_id']}/slots/{lane_b['slots'][1]['id']}/no-show",
+        headers=lane_b["ta_headers"],
+        json={"reason": "Absent"},
+    )
+    assert no_show.status_code == 200, no_show.text
+    _complete(
+        client, env["session_id"], lane_a["slots"][0]["id"],
+        lane_a["ta_headers"], clock, at_minutes=20,
+        criterion_scores=_scores(env, {"Code": 8, "Viva": 5}),
+    )
+    _start(
+        client, env["session_id"], lane_a["slots"][1]["id"],
+        lane_a["ta_headers"], clock, at_minutes=21,
+    )
+    _check_in(
+        client, env["session_id"], lane_a["slots"][2]["id"],
+        students["a3"][1], clock, at_minutes=30,
+    )
+    _complete(
+        client, env["session_id"], lane_a["slots"][1]["id"],
+        lane_a["ta_headers"], clock, at_minutes=31,
+        criterion_scores=_scores(env, {"Code": 6, "Viva": 8}),
+    )
+    _start(
+        client, env["session_id"], lane_a["slots"][2]["id"],
+        lane_a["ta_headers"], clock, at_minutes=32,
+    )
+    _complete(
+        client, env["session_id"], lane_a["slots"][2]["id"],
+        lane_a["ta_headers"], clock, at_minutes=44,
+        criterion_scores=_scores(env, {"Code": 10, "Viva": 10}),
+    )
+    _complete_session(client, env, clock, at_minutes=50)
+    env["students"] = students
+    return env
+
+
+def test_analytics_completed_session_with_penalties_and_no_show(
+    client, clock
+) -> None:
+    env = _build_completed_session(client, clock)
+    lane_a, lane_b = env["lanes"]
+
+    response = _analytics(client, env["session_id"], env["instructor_headers"])
+    assert response.status_code == 200, response.text
+    body = response.json()
+
+    assert body["status"] == "completed"
+    assert body["generated_at"] == _iso(_at(50))
+    assert body["slot_progress"] == {
+        "total": 8,
+        "open": 3,
+        "waiting": 0,
+        "checked_in": 0,
+        "in_progress": 0,
+        "completed": 4,
+        "no_show": 1,
+    }
+    assert body["duration"] == {
+        "planned_minutes": 15,
+        "completed_count": 4,
+        "average_minutes": 13.75,
+        "min_minutes": 10.0,
+        "max_minutes": 18.0,
+        "actual_durations_minutes": [18.0, 10.0, 12.0, 15.0],
+    }
+    assert body["score_distribution"] == {
+        "count": 4,
+        "mean": 66.45,
+        "median": 65.0,
+        "min": 55.8,
+        "max": 80.0,
+    }
+    assert body["per_ta"] == [
+        {
+            "ta_id": lane_a["ta_id"],
+            "ta_full_name": lane_a["ta_full_name"],
+            "lane_id": lane_a["id"],
+            "lane_order": 1,
+            "evaluation_count": 3,
+            "average_final_score": 69.27,
+            "average_raw_weighted_score": 78.0,
+            "average_awarded_percent": 78.33,
+        },
+        {
+            "ta_id": lane_b["ta_id"],
+            "ta_full_name": lane_b["ta_full_name"],
+            "lane_id": lane_b["id"],
+            "lane_order": 2,
+            "evaluation_count": 1,
+            "average_final_score": 58.0,
+            "average_raw_weighted_score": 58.0,
+            "average_awarded_percent": 55.0,
+        },
+    ]
+    assert body["penalty"] == {
+        "evaluated_count": 4,
+        "penalized_count": 2,
+        "average_penalty_percent": 15.0,
+        "total_penalty_percent": 30.0,
+        "average_deduction": 13.1,
+        "total_deduction": 26.2,
+        "override_count": 0,
+    }
+    assert body["lanes"] == [
+        {
+            "lane_id": lane_a["id"],
+            "lane_order": 1,
+            "ta_id": lane_a["ta_id"],
+            "ta_full_name": lane_a["ta_full_name"],
+            "slot_progress": {
+                "total": 4,
+                "open": 1,
+                "waiting": 0,
+                "checked_in": 0,
+                "in_progress": 0,
+                "completed": 3,
+                "no_show": 0,
+            },
+            "current_viva": None,
+            "on_break": False,
+            "break_ends_at": None,
+            "break_status": None,
+            "pending_break_ends_at": None,
+        },
+        {
+            "lane_id": lane_b["id"],
+            "lane_order": 2,
+            "ta_id": lane_b["ta_id"],
+            "ta_full_name": lane_b["ta_full_name"],
+            "slot_progress": {
+                "total": 4,
+                "open": 2,
+                "waiting": 0,
+                "checked_in": 0,
+                "in_progress": 0,
+                "completed": 1,
+                "no_show": 1,
+            },
+            "current_viva": None,
+            "on_break": False,
+            "break_ends_at": None,
+            "break_status": None,
+            "pending_break_ends_at": None,
+        },
+    ]
