@@ -205,6 +205,14 @@ class Lane(TimestampMixin, Base):
         order_by="Slot.slot_number",
     )
 
+    @property
+    def scheduled_breaks(self) -> list[LaneBreak]:
+        return [
+            lane_break
+            for lane_break in self.breaks
+            if lane_break.break_type == BreakType.SCHEDULED.value
+        ]
+
 
 class LaneBreak(TimestampMixin, Base):
     __tablename__ = "lane_breaks"

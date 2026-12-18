@@ -645,3 +645,422 @@ def test_cancel_pending_live_break_before_viva_end_recalculates_etas(
     assert events[-1]["delta_minutes"] == 20
     assert events[-1]["reason"] == "Maybe later"
     assert events[-1]["slot_id"] is None
+
+
+def _other_instructor_headers(client, clock):
+    provision_user(
+        now=clock.now(),
+        role="instructor",
+        full_name="Dr Imran Malik",
+        registration_number="STAFF-INS-Q8-B",
+        email="imran.q8@vivaflow.dev",
+        password="other-instructor-pass",
+    )
+    return auth_headers(
+        login_token(client, "imran.q8@vivaflow.dev", "other-instructor-pass")
+    )
+
+
+def test_live_break_permissions_lifecycle_and_closed_guards(client, clock) -> None:
+    env = _bootstrap_lane(client, clock, second_ta_suffix="two")
+    assert env["second_ta"] is not None
+    _, student_headers = _register_student(client, "perm")
+    other_instructor_headers = _other_instructor_headers(client, clock)
+    lane_url = f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}"
+
+    open_post = _post_live_break(
+        client,
+        env["session_id"],
+        env["lane_id"],
+        env["ta_headers"],
+    )
+    assert_error_envelope(open_post, 409, "session_not_active")
+
+    _activate(client, env["session_id"], env["instructor_headers"], clock)
+    clock.current = _at(1)
+
+    post_url = f"{lane_url}/live-breaks"
+    unauth = client.post(post_url, json={"duration_mins": 5})
+    assert_error_envelope(unauth, 401, "not_authenticated")
+    student_post = _post_live_break(
+        client, env["session_id"], env["lane_id"], student_headers
+    )
+    assert_error_envelope(student_post, 403, "forbidden")
+    other_ta_post = _post_live_break(
+        client,
+        env["session_id"],
+        env["lane_id"],
+        env["second_ta"]["headers"],
+    )
+    assert_error_envelope(other_ta_post, 404, "lane_not_found")
+    other_instructor_post = _post_live_break(
+        client, env["session_id"], env["lane_id"], other_instructor_headers
+    )
+    assert_error_envelope(other_instructor_post, 404, "session_not_found")
+    missing_session_post = _post_live_break(
+        client, 999999, env["lane_id"], env["instructor_headers"]
+    )
+    assert_error_envelope(missing_session_post, 404, "session_not_found")
+    missing_lane_post = _post_live_break(
+        client, env["session_id"], 999999, env["instructor_headers"]
+    )
+    assert_error_envelope(missing_lane_post, 404, "lane_not_found")
+
+    posted = _post_live_break(
+        client, env["session_id"], env["lane_id"], env["ta_headers"]
+    )
+    assert posted.status_code == 201, posted.text
+    break_id = posted.json()["id"]
+    assert posted.json()["note"] is None
+    assert posted.json()["status"] == "active"
+
+    overlap = _post_live_break(
+        client,
+        env["session_id"],
+        env["lane_id"],
+        env["instructor_headers"],
+        {"duration_mins": 20},
+    )
+    error = assert_error_envelope(overlap, 409, "live_break_already_exists")
+    assert error["details"]["break_id"] == break_id
+    assert error["details"]["status"] == "active"
+    assert datetime.fromisoformat(error["details"]["break_ends_at"]) == _at(11)
+
+    end_url = f"{lane_url}/live-breaks/{break_id}/end"
+    cancel_url = f"{lane_url}/live-breaks/{break_id}/cancel"
+    unauth_end = client.post(end_url)
+    assert_error_envelope(unauth_end, 401, "not_authenticated")
+    student_end = _end_live_break(
+        client, env["session_id"], env["lane_id"], break_id, student_headers
+    )
+    assert_error_envelope(student_end, 403, "forbidden")
+    other_ta_end = _end_live_break(
+        client,
+        env["session_id"],
+        env["lane_id"],
+        break_id,
+        env["second_ta"]["headers"],
+    )
+    assert_error_envelope(other_ta_end, 404, "lane_not_found")
+    other_instructor_end = _end_live_break(
+        client,
+        env["session_id"],
+        env["lane_id"],
+        break_id,
+        other_instructor_headers,
+    )
+    assert_error_envelope(other_instructor_end, 404, "session_not_found")
+
+    clock.current = _at(3)
+    ended = _end_live_break(
+        client, env["session_id"], env["lane_id"], break_id, env["ta_headers"]
+    )
+    assert ended.status_code == 200, ended.text
+    assert ended.json()["status"] == "ended"
+    assert ended.json()["ends_at"] == _iso(_at(3))
+
+    clock.current = _at(4)
+    end_again = _end_live_break(
+        client, env["session_id"], env["lane_id"], break_id, env["ta_headers"]
+    )
+    assert_error_envelope(end_again, 409, "live_break_closed")
+    cancel_ended = _cancel_live_break(
+        client, env["session_id"], env["lane_id"], break_id, env["ta_headers"]
+    )
+    assert_error_envelope(cancel_ended, 409, "live_break_closed")
+    missing_break = _end_live_break(
+        client, env["session_id"], env["lane_id"], 999999, env["ta_headers"]
+    )
+    assert_error_envelope(missing_break, 404, "live_break_not_found")
+
+    second_post = _post_live_break(
+        client,
+        env["session_id"],
+        env["lane_id"],
+        env["instructor_headers"],
+        {"duration_mins": 5},
+    )
+    assert second_post.status_code == 201, second_post.text
+    second_id = second_post.json()["id"]
+    wrong_lane_end = _end_live_break(
+        client,
+        env["session_id"],
+        env["second_ta"]["lane"]["id"],
+        second_id,
+        env["instructor_headers"],
+    )
+    assert_error_envelope(wrong_lane_end, 404, "live_break_not_found")
+
+    clock.current = _at(5)
+    cancelled = _cancel_live_break(
+        client,
+        env["session_id"],
+        env["lane_id"],
+        second_id,
+        env["ta_headers"],
+    )
+    assert cancelled.status_code == 200, cancelled.text
+    cancelled_body = cancelled.json()
+    assert cancelled_body["status"] == "cancelled"
+    assert cancelled_body["starts_at"] == _iso(_at(4))
+    assert cancelled_body["ends_at"] == _iso(_at(5))
+    cancel_again = _cancel_live_break(
+        client, env["session_id"], env["lane_id"], second_id, env["ta_headers"]
+    )
+    assert_error_envelope(cancel_again, 409, "live_break_closed")
+
+    clock.current = _at(6)
+    completed = client.post(
+        f"/api/v1/sessions/{env['session_id']}/complete",
+        headers=env["instructor_headers"],
+    )
+    assert completed.status_code == 200, completed.text
+    post_completed = _post_live_break(
+        client, env["session_id"], env["lane_id"], env["instructor_headers"]
+    )
+    assert_error_envelope(post_completed, 409, "session_not_active")
+    end_completed = _end_live_break(
+        client, env["session_id"], env["lane_id"], second_id, env["ta_headers"]
+    )
+    assert_error_envelope(end_completed, 409, "session_not_active")
+    cancel_completed = _cancel_live_break(
+        client, env["session_id"], env["lane_id"], second_id, env["ta_headers"]
+    )
+    assert_error_envelope(cancel_completed, 409, "session_not_active")
+
+
+def test_live_break_overlap_pending_and_expired_break_allows_new_post(
+    client, clock
+) -> None:
+    env = _bootstrap_lane(client, clock)
+    _, student_a_headers = _register_student(client, "overlap-a")
+    _, student_b_headers = _register_student(client, "overlap-b")
+    first_slot_id = env["slots"][0]["id"]
+    second_slot_id = env["slots"][1]["id"]
+    _book(client, env["session_id"], first_slot_id, student_a_headers)
+    _book(client, env["session_id"], second_slot_id, student_b_headers)
+    _activate(client, env["session_id"], env["instructor_headers"], clock)
+
+    clock.current = _at(0)
+    assert (
+        _check_in(
+            client, env["session_id"], first_slot_id, student_a_headers
+        ).status_code
+        == 200
+    )
+    clock.current = _at(2)
+    assert (
+        _start(
+            client, env["session_id"], first_slot_id, env["ta_headers"]
+        ).status_code
+        == 200
+    )
+
+    clock.current = _at(5)
+    pending_post = _post_live_break(
+        client,
+        env["session_id"],
+        env["lane_id"],
+        env["ta_headers"],
+        {"duration_mins": 10},
+    )
+    assert pending_post.status_code == 201, pending_post.text
+    first_break_id = pending_post.json()["id"]
+    assert pending_post.json()["status"] == "pending"
+
+    overlap = _post_live_break(
+        client, env["session_id"], env["lane_id"], env["instructor_headers"]
+    )
+    error = assert_error_envelope(overlap, 409, "live_break_already_exists")
+    assert error["details"]["break_id"] == first_break_id
+    assert error["details"]["status"] == "pending"
+
+    clock.current = _at(6)
+    cancelled = _cancel_live_break(
+        client,
+        env["session_id"],
+        env["lane_id"],
+        first_break_id,
+        env["ta_headers"],
+    )
+    assert cancelled.status_code == 200, cancelled.text
+
+    clock.current = _at(7)
+    second_post = _post_live_break(
+        client,
+        env["session_id"],
+        env["lane_id"],
+        env["ta_headers"],
+        {"duration_mins": 5},
+    )
+    assert second_post.status_code == 201, second_post.text
+    second_break_id = second_post.json()["id"]
+    assert second_post.json()["status"] == "pending"
+
+    clock.current = _at(10)
+    completed = _complete(
+        client, env["session_id"], first_slot_id, env["ta_headers"]
+    )
+    assert completed.status_code == 200, completed.text
+    queue = _lane_queue(client, env)
+    assert queue["break_status"] == "active"
+    assert queue["break_ends_at"] == _iso(_at(15))
+
+    active_overlap = _post_live_break(
+        client, env["session_id"], env["lane_id"], env["instructor_headers"]
+    )
+    assert_error_envelope(
+        active_overlap, 409, "live_break_already_exists"
+    )
+
+    clock.current = _at(16)
+    expired_then_new = _post_live_break(
+        client,
+        env["session_id"],
+        env["lane_id"],
+        env["instructor_headers"],
+        {"duration_mins": 10},
+    )
+    assert expired_then_new.status_code == 201, expired_then_new.text
+    new_break_id = expired_then_new.json()["id"]
+    assert expired_then_new.json()["status"] == "active"
+    assert expired_then_new.json()["starts_at"] == _iso(_at(16))
+    assert expired_then_new.json()["ends_at"] == _iso(_at(26))
+
+    old_end = _end_live_break(
+        client,
+        env["session_id"],
+        env["lane_id"],
+        second_break_id,
+        env["instructor_headers"],
+    )
+    assert_error_envelope(old_end, 409, "live_break_closed")
+
+    clock.current = _at(17)
+    ended = _end_live_break(
+        client,
+        env["session_id"],
+        env["lane_id"],
+        new_break_id,
+        env["instructor_headers"],
+    )
+    assert ended.status_code == 200, ended.text
+    assert ended.json()["ends_at"] == _iso(_at(17))
+
+
+def test_live_break_validation_and_scheduled_break_crud_stays_separate(
+    client, clock
+) -> None:
+    env = _bootstrap_lane(
+        client,
+        clock,
+        breaks=[{"after_slot_number": 1, "duration_mins": 5}],
+    )
+    _activate(client, env["session_id"], env["instructor_headers"], clock)
+    clock.current = _at(1)
+
+    invalid_payloads = [
+        {},
+        {"duration_mins": 0},
+        {"duration_mins": -1},
+        {"duration_mins": 10, "extra": "nope"},
+        {"duration_mins": 10, "note": "x" * 501},
+    ]
+    for payload in invalid_payloads:
+        response = client.post(
+            f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}/live-breaks",
+            headers=env["ta_headers"],
+            json=payload,
+        )
+        assert_error_envelope(response, 422, "validation_error")
+
+    session_view = client.get(
+        f"/api/v1/sessions/{env['session_id']}",
+        headers=env["instructor_headers"],
+    )
+    assert session_view.status_code == 200, session_view.text
+    lane_view = next(
+        lane
+        for lane in session_view.json()["lanes"]
+        if lane["id"] == env["lane_id"]
+    )
+    scheduled_breaks = [
+        lane_break
+        for lane_break in lane_view["breaks"]
+        if lane_break["break_type"] == "scheduled"
+    ]
+    assert len(scheduled_breaks) == 1
+    scheduled_break_id = scheduled_breaks[0]["id"]
+
+    posted = _post_live_break(
+        client,
+        env["session_id"],
+        env["lane_id"],
+        env["ta_headers"],
+        {"duration_mins": 5, "note": "   "},
+    )
+    assert posted.status_code == 201, posted.text
+    assert posted.json()["note"] is None
+    live_break_id = posted.json()["id"]
+
+    session_with_live = client.get(
+        f"/api/v1/sessions/{env['session_id']}",
+        headers=env["instructor_headers"],
+    )
+    assert session_with_live.status_code == 200, session_with_live.text
+    lane_with_live = next(
+        lane
+        for lane in session_with_live.json()["lanes"]
+        if lane["id"] == env["lane_id"]
+    )
+    assert [item["id"] for item in lane_with_live["breaks"]] == [
+        scheduled_break_id
+    ]
+    assert all(
+        item["break_type"] == "scheduled"
+        for item in lane_with_live["breaks"]
+    )
+
+    scheduled_id_as_live = _end_live_break(
+        client,
+        env["session_id"],
+        env["lane_id"],
+        scheduled_break_id,
+        env["instructor_headers"],
+    )
+    assert_error_envelope(scheduled_id_as_live, 404, "live_break_not_found")
+
+    patch_scheduled = client.patch(
+        f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}/breaks/{scheduled_break_id}",
+        headers=env["instructor_headers"],
+        json={"duration_mins": 10},
+    )
+    assert_error_envelope(patch_scheduled, 409, "session_not_draft")
+    delete_scheduled = client.delete(
+        f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}/breaks/{scheduled_break_id}",
+        headers=env["instructor_headers"],
+    )
+    assert_error_envelope(delete_scheduled, 409, "session_not_draft")
+
+    clock.current = _at(2)
+    ended = _end_live_break(
+        client,
+        env["session_id"],
+        env["lane_id"],
+        live_break_id,
+        env["instructor_headers"],
+    )
+    assert ended.status_code == 200, ended.text
+
+    scheduler_view_after = client.get(
+        f"/api/v1/sessions/{env['session_id']}",
+        headers=env["instructor_headers"],
+    )
+    assert scheduler_view_after.status_code == 200, scheduler_view_after.text
+    assert any(
+        lane_break["id"] == scheduled_break_id
+        and lane_break["break_type"] == "scheduled"
+        and lane_break["duration_mins"] == 5
+        for lane in scheduler_view_after.json()["lanes"]
+        for lane_break in lane["breaks"]
+    )
