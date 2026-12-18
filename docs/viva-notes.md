@@ -353,8 +353,8 @@ The proposal mentioned a Course Coordinator in one table but listed only three r
 
 - ✅ Proposal, glossary, decision records (ADRs), backend spec (Issue #1), ticket breakdown (#2–#14)
 - ✅ Clickable ripple-policy prototype on branch `prototype/ripple-policy` (not merged; decision recorded in ADR-0001)
-- ⏳ Application code: next up is **#2 — Backend scaffold, auth & RBAC foundation**
-- Remaining tickets follow the dependency graph on GitHub; the frontier starts at #2.
+- ✅ **#2 — Backend scaffold, auth & RBAC foundation**: FastAPI app under `/api/v1` with Swagger/OpenAPI, PostgreSQL + SQLAlchemy 2.0 + Alembic initial migration, student registration, bcrypt password hashes, HS256 JWT login (8h default), profile endpoint, role dependencies, stable error envelope, idempotent account provisioning/seed CLI, and pytest HTTP-seam harness against real PostgreSQL with an injectable clock.
+- ⏳ Remaining tickets follow the dependency graph on GitHub; the next frontier follows #2's dependents.
 
 ---
 
