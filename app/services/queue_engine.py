@@ -37,13 +37,6 @@ def _latest(*values: datetime | None) -> datetime | None:
     return max(present)
 
 
-_UNRESOLVED_STATUSES = {
-    SlotStatus.WAITING.value,
-    SlotStatus.CHECKED_IN.value,
-    SlotStatus.IN_PROGRESS.value,
-}
-
-
 def project_lane(
     slots: list[ProjectionSlot] | tuple[ProjectionSlot, ...],
     *,
@@ -143,5 +136,4 @@ __all__ = [
     "LaneProjection",
     "ProjectionSlot",
     "project_lane",
-    "_UNRESOLVED_STATUSES",
 ]
