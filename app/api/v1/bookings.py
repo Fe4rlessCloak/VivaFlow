@@ -28,3 +28,23 @@ def book_slot(
         now=now,
     )
     return SlotRead.model_validate(slot)
+
+
+@router.delete(
+    "/{session_id}/slots/{slot_id}/booking", response_model=SlotRead
+)
+def cancel_booking(
+    session_id: int,
+    slot_id: int,
+    db: DbSession,
+    now: Now,
+    current_user: StudentUser,
+) -> SlotRead:
+    slot = booking_service.cancel_booking(
+        db,
+        session_id=session_id,
+        slot_id=slot_id,
+        student=current_user,
+        now=now,
+    )
+    return SlotRead.model_validate(slot)

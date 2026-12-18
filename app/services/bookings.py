@@ -130,3 +130,31 @@ def book_slot(
         raise slot_not_available() from exc
     db.refresh(slot)
     return slot
+
+
+def cancel_booking(
+    db: Session,
+    *,
+    session_id: int,
+    slot_id: int,
+    student: User,
+    now: datetime,
+) -> Slot:
+    session = _get_session(db, session_id)
+    _ensure_open(session)
+    slot = _get_session_slot(db, session.id, slot_id)
+
+    if (
+        slot.student_id != student.id
+        or slot.status != SlotStatus.WAITING.value
+    ):
+        raise AppError(
+            404,
+            "booking_not_found",
+            "You do not have a booking for this Slot.",
+        )
+
+    _mark_open(slot, now)
+    db.commit()
+    db.refresh(slot)
+    return slot

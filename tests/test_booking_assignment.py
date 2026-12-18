@@ -238,3 +238,139 @@ def test_student_books_one_free_slot_and_second_booking_in_session_is_rejected(
     final_ids = [slot["id"] for slot in final_browse.json()["slots"]]
     assert second_slot_id in final_ids
     assert len(final_ids) == len(slot_ids) - 1
+
+
+def test_student_cancels_and_rebooks_before_session_is_active(
+    client, clock
+) -> None:
+    instructor_headers = _setup_instructor(client, clock)
+    session = _create_open_session(client, clock, instructor_headers)
+    student, student_headers = _register_and_login_student(client, "cancel")
+    slot_ids = _free_slot_ids(client, student_headers, session["id"])
+    first_slot_id, second_slot_id = slot_ids[0], slot_ids[1]
+
+    booked = client.post(
+        f"/api/v1/sessions/{session['id']}/slots/{first_slot_id}/book",
+        headers=student_headers,
+    )
+    assert booked.status_code == 200, booked.text
+    scheduled_start = booked.json()["scheduled_start"]
+
+    cancelled = client.delete(
+        f"/api/v1/sessions/{session['id']}/slots/{first_slot_id}/booking",
+        headers=student_headers,
+    )
+    assert cancelled.status_code == 200, cancelled.text
+    assert cancelled.json()["id"] == first_slot_id
+    assert cancelled.json()["student_id"] is None
+    assert cancelled.json()["status"] == "open"
+    assert cancelled.json()["estimated_start"] == scheduled_start
+
+    browse_after_cancel = client.get(
+        f"/api/v1/sessions/{session['id']}", headers=student_headers
+    )
+    assert browse_after_cancel.status_code == 200
+    open_ids = [slot["id"] for slot in browse_after_cancel.json()["slots"]]
+    assert first_slot_id in open_ids
+    assert len(open_ids) == len(slot_ids)
+
+    cancel_again = client.delete(
+        f"/api/v1/sessions/{session['id']}/slots/{first_slot_id}/booking",
+        headers=student_headers,
+    )
+    assert_error_envelope(cancel_again, 404, "booking_not_found")
+
+    rebooked = client.post(
+        f"/api/v1/sessions/{session['id']}/slots/{second_slot_id}/book",
+        headers=student_headers,
+    )
+    assert rebooked.status_code == 200, rebooked.text
+    assert rebooked.json()["student_id"] == student["id"]
+    assert rebooked.json()["status"] == "waiting"
+
+    cancel_second = client.delete(
+        f"/api/v1/sessions/{session['id']}/slots/{second_slot_id}/booking",
+        headers=student_headers,
+    )
+    assert cancel_second.status_code == 200, cancel_second.text
+    rebook_first = client.post(
+        f"/api/v1/sessions/{session['id']}/slots/{first_slot_id}/book",
+        headers=student_headers,
+    )
+    assert rebook_first.status_code == 200, rebook_first.text
+    assert rebook_first.json()["student_id"] == student["id"]
+    assert rebook_first.json()["status"] == "waiting"
+
+
+def test_booking_and_cancel_are_rejected_once_session_is_active_or_completed(
+    client, clock
+) -> None:
+    instructor_headers = _setup_instructor(client, clock)
+    session = _create_open_session(client, clock, instructor_headers)
+    student, student_headers = _register_and_login_student(client, "gate")
+    slot_ids = _free_slot_ids(client, student_headers, session["id"])
+    first_slot_id, second_slot_id = slot_ids[0], slot_ids[1]
+
+    booked = client.post(
+        f"/api/v1/sessions/{session['id']}/slots/{first_slot_id}/book",
+        headers=student_headers,
+    )
+    assert booked.status_code == 200, booked.text
+
+    started = client.post(
+        f"/api/v1/sessions/{session['id']}/start",
+        headers=instructor_headers,
+    )
+    assert started.status_code == 200, started.text
+
+    cancel_active = client.delete(
+        f"/api/v1/sessions/{session['id']}/slots/{first_slot_id}/booking",
+        headers=student_headers,
+    )
+    assert_error_envelope(cancel_active, 409, "session_not_open")
+    book_active = client.post(
+        f"/api/v1/sessions/{session['id']}/slots/{second_slot_id}/book",
+        headers=student_headers,
+    )
+    assert_error_envelope(book_active, 409, "session_not_open")
+
+    owner_view = client.get(
+        f"/api/v1/sessions/{session['id']}", headers=instructor_headers
+    )
+    assert owner_view.status_code == 200
+    slots_by_id = {slot["id"]: slot for slot in owner_view.json()["slots"]}
+    assert slots_by_id[first_slot_id]["status"] == "waiting"
+    assert slots_by_id[first_slot_id]["student_id"] == student["id"]
+    assert slots_by_id[second_slot_id]["status"] == "open"
+    assert slots_by_id[second_slot_id]["student_id"] is None
+
+    completed_session = _create_open_session(
+        client,
+        clock,
+        instructor_headers,
+        start_time="2026-01-21T09:00:00Z",
+        end_time="2026-01-21T10:00:00Z",
+        slot_duration_mins=30,
+    )
+    completed_slot_id = _free_slot_ids(
+        client, student_headers, completed_session["id"]
+    )[0]
+    assert client.post(
+        f"/api/v1/sessions/{completed_session['id']}/start",
+        headers=instructor_headers,
+    ).status_code == 200
+    assert client.post(
+        f"/api/v1/sessions/{completed_session['id']}/complete",
+        headers=instructor_headers,
+    ).status_code == 200
+
+    book_completed = client.post(
+        f"/api/v1/sessions/{completed_session['id']}/slots/{completed_slot_id}/book",
+        headers=student_headers,
+    )
+    assert_error_envelope(book_completed, 409, "session_not_open")
+    cancel_completed = client.delete(
+        f"/api/v1/sessions/{completed_session['id']}/slots/{completed_slot_id}/booking",
+        headers=student_headers,
+    )
+    assert_error_envelope(cancel_completed, 409, "session_not_open")
