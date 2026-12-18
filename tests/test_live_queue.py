@@ -492,6 +492,8 @@ def test_student_live_view_shows_own_position_and_no_peer_data(
         "current_projected_end",
         "on_break",
         "break_ends_at",
+        "break_status",
+        "pending_break_ends_at",
         "slot",
     }
     assert body["session_id"] == env["session_id"]

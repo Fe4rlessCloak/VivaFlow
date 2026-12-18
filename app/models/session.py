@@ -35,6 +35,16 @@ class BreakType(str, Enum):
     LIVE = "live"
 
 
+class LiveBreakStatus(str, Enum):
+    PENDING = "pending"
+    ACTIVE = "active"
+    ENDED = "ended"
+    CANCELLED = "cancelled"
+
+
+LIVE_BREAK_STATUS_VALUES = tuple(status.value for status in LiveBreakStatus)
+
+
 class SlotStatus(str, Enum):
     OPEN = "open"
     WAITING = "waiting"
@@ -208,18 +218,54 @@ class LaneBreak(TimestampMixin, Base):
             name="ck_lane_breaks_after_slot_number",
         ),
         CheckConstraint(
+            "(break_type = 'scheduled' AND ("
             "(after_slot_number IS NOT NULL "
             "AND duration_mins IS NOT NULL "
             "AND starts_at IS NULL AND ends_at IS NULL) "
             "OR (after_slot_number IS NULL "
             "AND duration_mins IS NULL "
             "AND starts_at IS NOT NULL AND ends_at IS NOT NULL "
-            "AND ends_at > starts_at)",
+            "AND ends_at > starts_at))) "
+            "OR (break_type = 'live' "
+            "AND after_slot_number IS NULL "
+            "AND duration_mins IS NOT NULL "
+            "AND ((status = 'pending' "
+            "AND starts_at IS NULL AND ends_at IS NULL) "
+            "OR (status = 'active' "
+            "AND starts_at IS NOT NULL AND ends_at IS NOT NULL "
+            "AND ends_at > starts_at) "
+            "OR (status = 'ended' "
+            "AND starts_at IS NOT NULL AND ends_at IS NOT NULL "
+            "AND ends_at >= starts_at) "
+            "OR (status = 'cancelled' "
+            "AND ((starts_at IS NULL AND ends_at IS NULL) "
+            "OR (starts_at IS NOT NULL AND ends_at IS NOT NULL "
+            "AND ends_at >= starts_at)))))",
             name="ck_lane_breaks_shape",
+        ),
+        CheckConstraint(
+            "(break_type = 'scheduled' "
+            "AND status IS NULL AND actor_id IS NULL) "
+            "OR (break_type = 'live' "
+            "AND status IN ("
+            + ", ".join(
+                f"'{value}'" for value in LIVE_BREAK_STATUS_VALUES
+            )
+            + ") "
+            "AND actor_id IS NOT NULL)",
+            name="ck_lane_breaks_live_status",
         ),
         CheckConstraint(
             "duration_mins IS NULL OR duration_mins >= 1",
             name="ck_lane_breaks_duration_mins",
+        ),
+        Index(
+            "uq_lane_breaks_one_open_live",
+            "lane_id",
+            unique=True,
+            postgresql_where=text(
+                "break_type = 'live' AND status IN ('pending', 'active')"
+            ),
         ),
     )
 
@@ -243,6 +289,12 @@ class LaneBreak(TimestampMixin, Base):
     ends_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    status: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    actor_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    note: Mapped[str | None] = mapped_column(String(500), nullable=True)
 
     lane: Mapped[Lane] = relationship(back_populates="breaks")
 

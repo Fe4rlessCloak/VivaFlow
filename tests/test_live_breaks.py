@@ -1,0 +1,333 @@
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from tests.helpers import (
+    assert_error_envelope,
+    auth_headers,
+    login_token,
+    provision_user,
+    register_student,
+    session_payload,
+)
+
+T0 = datetime(2026, 1, 20, 9, 0, tzinfo=timezone.utc)
+
+
+def _at(minutes: int) -> datetime:
+    return T0 + timedelta(minutes=minutes)
+
+
+def _iso(value: datetime) -> str:
+    return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _provision_instructor(
+    client, clock, *, email: str = "instructor.q8@vivaflow.dev"
+):
+    instructor_id = provision_user(
+        now=clock.now(),
+        role="instructor",
+        full_name="Dr Sara Ahmed",
+        registration_number="STAFF-INS-Q8",
+        email=email,
+        password="instructor-pass",
+    )
+    token = login_token(client, email, "instructor-pass")
+    return instructor_id, auth_headers(token)
+
+
+def _provision_ta(
+    client,
+    clock,
+    suffix: str = "one",
+    *,
+    full_name: str | None = None,
+):
+    email = f"ta.{suffix}.q8@vivaflow.dev"
+    ta_id = provision_user(
+        now=clock.now(),
+        role="ta",
+        full_name=full_name or f"TA {suffix}",
+        registration_number=f"STAFF-TA-Q8-{suffix.upper()}",
+        email=email,
+        password="ta-password-123",
+    )
+    token = login_token(client, email, "ta-password-123")
+    return ta_id, auth_headers(token)
+
+
+def _register_student(client, suffix: str, *, full_name: str | None = None):
+    email = f"student.{suffix}.q8@vivaflow.dev"
+    payload = {
+        "full_name": full_name or f"Student {suffix}",
+        "registration_number": f"FA23-BCS-Q8-{suffix.upper()}",
+        "email": email,
+    }
+    user = register_student(client, **payload)
+    token = login_token(client, email, "correct-horse-battery")
+    return user, auth_headers(token)
+
+
+def _bootstrap_lane(
+    client,
+    clock,
+    *,
+    start_minutes: int = 0,
+    end_minutes: int = 60,
+    slot_duration_mins: int = 15,
+    breaks: list[dict[str, Any]] | None = None,
+    second_ta_suffix: str | None = None,
+):
+    clock.current = T0 - timedelta(minutes=5)
+    instructor_id, instructor_headers = _provision_instructor(client, clock)
+    ta_id, ta_headers = _provision_ta(client, clock, "one")
+
+    payload = session_payload(
+        start_time=_iso(_at(start_minutes)),
+        end_time=_iso(_at(end_minutes)),
+        slot_duration_mins=slot_duration_mins,
+        submission_deadline=_iso(_at(-60)),
+    )
+    response = client.post(
+        "/api/v1/sessions", headers=instructor_headers, json=payload
+    )
+    assert response.status_code == 201, response.text
+    session = response.json()
+
+    response = client.post(
+        f"/api/v1/sessions/{session['id']}/rubric-criteria",
+        headers=instructor_headers,
+        json={"title": "Viva", "max_score": 10, "weight_percent": 100},
+    )
+    assert response.status_code == 201, response.text
+
+    response = client.post(
+        f"/api/v1/sessions/{session['id']}/lanes",
+        headers=instructor_headers,
+        json={"ta_id": ta_id},
+    )
+    assert response.status_code == 201, response.text
+    lane = response.json()
+
+    for lane_break in breaks or []:
+        response = client.post(
+            f"/api/v1/sessions/{session['id']}/lanes/{lane['id']}/breaks",
+            headers=instructor_headers,
+            json=lane_break,
+        )
+        assert response.status_code == 201, response.text
+
+    second_ta = None
+    if second_ta_suffix is not None:
+        second_ta_id, second_ta_headers = _provision_ta(
+            client, clock, second_ta_suffix
+        )
+        response = client.post(
+            f"/api/v1/sessions/{session['id']}/lanes",
+            headers=instructor_headers,
+            json={"ta_id": second_ta_id},
+        )
+        assert response.status_code == 201, response.text
+        second_ta = {
+            "id": second_ta_id,
+            "headers": second_ta_headers,
+            "lane": response.json(),
+        }
+
+    response = client.post(
+        f"/api/v1/sessions/{session['id']}/publish",
+        headers=instructor_headers,
+    )
+    assert response.status_code == 200, response.text
+    published = response.json()
+    slots = sorted(
+        (
+            slot
+            for slot in published["slots"]
+            if slot["lane_id"] == lane["id"]
+        ),
+        key=lambda slot: slot["slot_number"],
+    )
+    return {
+        "instructor_id": instructor_id,
+        "instructor_headers": instructor_headers,
+        "ta_id": ta_id,
+        "ta_headers": ta_headers,
+        "lane_id": lane["id"],
+        "session_id": session["id"],
+        "slots": slots,
+        "second_ta": second_ta,
+    }
+
+
+def _book(client, session_id: int, slot_id: int, headers: dict[str, str]) -> dict:
+    response = client.post(
+        f"/api/v1/sessions/{session_id}/slots/{slot_id}/book",
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _activate(
+    client,
+    session_id: int,
+    instructor_headers: dict[str, str],
+    clock,
+    at: datetime | None = None,
+) -> None:
+    clock.current = at or T0
+    response = client.post(
+        f"/api/v1/sessions/{session_id}/start",
+        headers=instructor_headers,
+    )
+    assert response.status_code == 200, response.text
+
+
+def _check_in(client, session_id: int, slot_id: int, headers):
+    return client.post(
+        f"/api/v1/sessions/{session_id}/slots/{slot_id}/check-in",
+        headers=headers,
+    )
+
+
+def _start(client, session_id: int, slot_id: int, headers):
+    return client.post(
+        f"/api/v1/sessions/{session_id}/slots/{slot_id}/start",
+        headers=headers,
+    )
+
+
+def _complete(client, session_id: int, slot_id: int, headers):
+    return client.post(
+        f"/api/v1/sessions/{session_id}/slots/{slot_id}/complete",
+        headers=headers,
+    )
+
+
+def _post_live_break(
+    client, session_id: int, lane_id: int, headers, json: dict | None = None
+):
+    return client.post(
+        f"/api/v1/sessions/{session_id}/lanes/{lane_id}/live-breaks",
+        headers=headers,
+        json=json if json is not None else {"duration_mins": 10},
+    )
+
+
+def _end_live_break(client, session_id: int, lane_id: int, break_id: int, headers):
+    return client.post(
+        f"/api/v1/sessions/{session_id}/lanes/{lane_id}/live-breaks/{break_id}/end",
+        headers=headers,
+    )
+
+
+def _cancel_live_break(client, session_id: int, lane_id: int, break_id: int, headers):
+    return client.post(
+        f"/api/v1/sessions/{session_id}/lanes/{lane_id}/live-breaks/{break_id}/cancel",
+        headers=headers,
+    )
+
+
+def _lane_queue(client, env, headers=None) -> dict:
+    response = client.get(
+        f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}/queue",
+        headers=headers or env["instructor_headers"],
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _events(client, env, headers=None) -> list[dict]:
+    response = client.get(
+        f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}/queue-events",
+        headers=headers or env["instructor_headers"],
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _live(client, session_id: int, headers) -> dict:
+    response = client.get(
+        f"/api/v1/sessions/{session_id}/me/live", headers=headers
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_post_live_break_on_idle_lane_starts_now_blocks_start_and_pushes_etas(
+    client, clock
+) -> None:
+    env = _bootstrap_lane(client, clock)
+    student_a, student_a_headers = _register_student(client, "idle-a")
+    _, student_b_headers = _register_student(client, "idle-b")
+    first_slot_id = env["slots"][0]["id"]
+    second_slot_id = env["slots"][1]["id"]
+    _book(client, env["session_id"], first_slot_id, student_a_headers)
+    _book(client, env["session_id"], second_slot_id, student_b_headers)
+    _activate(client, env["session_id"], env["instructor_headers"], clock)
+    clock.current = _at(0)
+    assert (
+        _check_in(
+            client, env["session_id"], first_slot_id, student_a_headers
+        ).status_code
+        == 200
+    )
+
+    clock.current = _at(2)
+    response = _post_live_break(
+        client,
+        env["session_id"],
+        env["lane_id"],
+        env["ta_headers"],
+        {"duration_mins": 10, "note": "Short break"},
+    )
+    assert response.status_code == 201, response.text
+    break_body = response.json()
+    assert break_body["lane_id"] == env["lane_id"]
+    assert break_body["break_type"] == "live"
+    assert break_body["status"] == "active"
+    assert break_body["duration_mins"] == 10
+    assert break_body["actor_id"] == env["ta_id"]
+    assert break_body["note"] == "Short break"
+    assert break_body["starts_at"] == _iso(_at(2))
+    assert break_body["ends_at"] == _iso(_at(12))
+
+    blocked = _start(
+        client, env["session_id"], first_slot_id, env["ta_headers"]
+    )
+    error = assert_error_envelope(blocked, 409, "lane_on_break")
+    assert datetime.fromisoformat(error["details"]["break_ends_at"]) == _at(12)
+
+    queue = _lane_queue(client, env)
+    assert queue["on_break"] is True
+    assert queue["break_ends_at"] == _iso(_at(12))
+    assert queue["break_status"] == "active"
+    assert queue["pending_break_ends_at"] is None
+    assert queue["slots"][0]["estimated_start"] == _iso(_at(12))
+    assert queue["slots"][1]["estimated_start"] == _iso(_at(27))
+
+    live = _live(client, env["session_id"], student_a_headers)
+    assert live["on_break"] is True
+    assert live["break_ends_at"] == _iso(_at(12))
+    assert live["break_status"] == "active"
+    assert live["pending_break_ends_at"] is None
+    assert live["estimated_start"] == _iso(_at(12))
+
+    events = _events(client, env, env["ta_headers"])
+    break_events = [
+        event for event in events if event["event_type"].startswith("live_break")
+    ]
+    assert break_events == [
+        {
+            "id": break_events[0]["id"],
+            "session_id": env["session_id"],
+            "lane_id": env["lane_id"],
+            "slot_id": None,
+            "event_type": "live_break_start",
+            "actor_id": env["ta_id"],
+            "delta_minutes": 10,
+            "reason": "Short break",
+            "created_at": _iso(_at(2)),
+        }
+    ]
