@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from datetime import datetime
 
 from sqlalchemy import select
@@ -13,6 +14,21 @@ from app.models.session import (
     SlotStatus,
 )
 from app.models.user import Role, User
+from app.services.queue_engine import (
+    LaneProjection,
+    ProjectionSlot,
+    project_lane,
+)
+
+UNRESOLVED_SLOT_STATUSES = (
+    SlotStatus.WAITING.value,
+    SlotStatus.CHECKED_IN.value,
+    SlotStatus.IN_PROGRESS.value,
+)
+TERMINAL_SLOT_STATUSES = (
+    SlotStatus.COMPLETED.value,
+    SlotStatus.NO_SHOW.value,
+)
 
 
 def session_not_found() -> AppError:
@@ -41,6 +57,38 @@ def slot_not_waiting() -> AppError:
         "slot_not_waiting",
         "Slot is not waiting for Check-in.",
     )
+
+
+def booking_not_found() -> AppError:
+    return AppError(
+        404,
+        "booking_not_found",
+        "No Slot booked in this Evaluation Session.",
+    )
+
+
+@dataclass
+class LaneQueueSnapshot:
+    session: EvaluationSession
+    lane: Lane
+    slots: list[Slot]
+    projection: LaneProjection
+    now: datetime
+    on_break: bool
+    break_ends_at: datetime | None
+
+
+@dataclass
+class StudentLiveSnapshot:
+    session: EvaluationSession
+    lane: Lane
+    slot: Slot
+    position: int | None
+    estimated_start: datetime | None
+    viva_in_progress: bool
+    current_projected_end: datetime | None
+    on_break: bool
+    break_ends_at: datetime | None
 
 
 def record_queue_event(
@@ -111,6 +159,69 @@ def resolve_staff_lane(
     raise AppError(403, "forbidden", "Staff access is required.")
 
 
+def lock_lane_slots(db: Session, lane_id: int) -> list[Slot]:
+    """Lock and return a Lane's Slots in deterministic queue order."""
+    return list(
+        db.scalars(
+            select(Slot)
+            .where(Slot.lane_id == lane_id)
+            .order_by(Slot.queue_position, Slot.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).all()
+    )
+
+
+def get_active_live_break_end(lane: Lane, now: datetime) -> datetime | None:
+    """Return the end of an active live Break blocking the Lane, if any.
+
+    Ticket #8 persists live LaneBreak rows and will implement this lookup.
+    Until then no live Break interval exists.
+    """
+    return None
+
+
+def lane_break_status(lane: Lane, now: datetime) -> tuple[bool, datetime | None]:
+    break_end = get_active_live_break_end(lane, now)
+    if break_end is not None and break_end > now:
+        return True, break_end
+    return False, None
+
+
+def _projection_slot(slot: Slot) -> ProjectionSlot:
+    return ProjectionSlot(
+        id=slot.id,
+        queue_position=slot.queue_position,
+        scheduled_start=slot.scheduled_start,
+        status=slot.status,
+        actual_start=slot.actual_start,
+        actual_end=slot.actual_end,
+    )
+
+
+def recalculate_lane(
+    db: Session,
+    *,
+    session: EvaluationSession,
+    lane: Lane,
+    slots: list[Slot],
+    now: datetime,
+) -> LaneProjection:
+    break_end = get_active_live_break_end(lane, now)
+    projection = project_lane(
+        [_projection_slot(slot) for slot in slots],
+        now=now,
+        slot_duration_mins=session.slot_duration_mins,
+        active_break_end=break_end,
+    )
+    for slot in slots:
+        new_eta = projection.estimated_starts[slot.id]
+        if slot.estimated_start != new_eta:
+            slot.estimated_start = new_eta
+            slot.updated_at = now
+    return projection
+
+
 def check_in_slot(
     db: Session,
     *,
@@ -125,35 +236,133 @@ def check_in_slot(
     if session.status != SessionStatus.ACTIVE.value:
         raise session_not_active()
 
-    slot = db.scalar(
-        select(Slot)
-        .where(
+    initial = db.scalar(
+        select(Slot).where(
             Slot.id == slot_id,
             Slot.session_id == session.id,
             Slot.student_id == student.id,
         )
-        .with_for_update()
     )
-    if slot is None:
+    if initial is None:
         raise slot_not_found()
-    if slot.status != SlotStatus.WAITING.value:
+
+    slots = lock_lane_slots(db, initial.lane_id)
+    target = next((slot for slot in slots if slot.id == slot_id), None)
+    if target is None or target.student_id != student.id:
+        raise slot_not_found()
+    if target.status != SlotStatus.WAITING.value:
         raise slot_not_waiting()
 
-    slot.status = SlotStatus.CHECKED_IN.value
-    slot.check_in_time = now
-    slot.updated_at = now
+    target.status = SlotStatus.CHECKED_IN.value
+    target.check_in_time = now
+    target.updated_at = now
     record_queue_event(
         db,
         session_id=session.id,
-        lane_id=slot.lane_id,
-        slot_id=slot.id,
+        lane_id=target.lane_id,
+        slot_id=target.id,
         event_type=QueueEventType.CHECK_IN,
         actor_id=student.id,
         now=now,
     )
+    lane = db.get(Lane, target.lane_id)
+    assert lane is not None
+    recalculate_lane(
+        db, session=session, lane=lane, slots=slots, now=now
+    )
     db.commit()
-    db.refresh(slot)
-    return slot
+    db.refresh(target)
+    return target
+
+
+def get_lane_queue(
+    db: Session,
+    *,
+    session_id: int,
+    lane_id: int,
+    user: User,
+    now: datetime,
+) -> LaneQueueSnapshot:
+    session, lane = resolve_staff_lane(
+        db, session_id=session_id, lane_id=lane_id, user=user
+    )
+    slots = lock_lane_slots(db, lane.id)
+    projection = recalculate_lane(
+        db, session=session, lane=lane, slots=slots, now=now
+    )
+    on_break, break_ends_at = lane_break_status(lane, now)
+    db.commit()
+    return LaneQueueSnapshot(
+        session=session,
+        lane=lane,
+        slots=slots,
+        projection=projection,
+        now=now,
+        on_break=on_break,
+        break_ends_at=break_ends_at,
+    )
+
+
+def get_student_live_view(
+    db: Session,
+    *,
+    session_id: int,
+    student: User,
+    now: datetime,
+) -> StudentLiveSnapshot:
+    session = db.get(EvaluationSession, session_id)
+    if session is None:
+        raise session_not_found()
+
+    initial = db.scalar(
+        select(Slot).where(
+            Slot.session_id == session.id,
+            Slot.student_id == student.id,
+        )
+    )
+    if initial is None:
+        raise booking_not_found()
+
+    slots = lock_lane_slots(db, initial.lane_id)
+    target_index = next(
+        (index for index, slot in enumerate(slots) if slot.id == initial.id),
+        None,
+    )
+    if target_index is None:
+        raise booking_not_found()
+    target = slots[target_index]
+    lane = db.get(Lane, target.lane_id)
+    assert lane is not None
+    projection = recalculate_lane(
+        db, session=session, lane=lane, slots=slots, now=now
+    )
+    on_break, break_ends_at = lane_break_status(lane, now)
+
+    if target.status in TERMINAL_SLOT_STATUSES:
+        position: int | None = None
+    else:
+        ahead = sum(
+            1
+            for slot in slots[:target_index]
+            if slot.status in UNRESOLVED_SLOT_STATUSES
+        )
+        position = ahead + 1
+
+    estimated_start = projection.estimated_starts[target.id]
+    viva_in_progress = projection.in_progress_slot_id is not None
+    current_projected_end = projection.in_progress_projected_end
+    db.commit()
+    return StudentLiveSnapshot(
+        session=session,
+        lane=lane,
+        slot=target,
+        position=position,
+        estimated_start=estimated_start,
+        viva_in_progress=viva_in_progress,
+        current_projected_end=current_projected_end,
+        on_break=on_break,
+        break_ends_at=break_ends_at,
+    )
 
 
 def list_queue_events(

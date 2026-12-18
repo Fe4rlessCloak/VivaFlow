@@ -55,6 +55,8 @@ class LaneQueueRead(BaseModel):
 
 
 class StudentLiveSlotRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: int
     lane_id: int
     slot_number: int

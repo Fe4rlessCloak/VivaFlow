@@ -328,3 +328,220 @@ def test_check_in_guards_non_active_wrong_student_and_repeat(
     assert events.status_code == 200, events.text
     assert [event["event_type"] for event in events.json()] == ["check_in"]
     assert events.json()[0]["actor_id"] == student_a["id"]
+
+
+def test_staff_lane_queue_view_lists_slots_with_identities_and_is_scoped(
+    client, clock
+) -> None:
+    env = _bootstrap_lane(client, clock, second_ta_suffix="two")
+    assert env["second_ta"] is not None
+    student, student_headers = _register_student(
+        client, "view-a", full_name="Ayesha View"
+    )
+    _book(client, env["session_id"], env["slots"][0]["id"], student_headers)
+    _activate(client, env["session_id"], env["instructor_headers"], clock)
+    clock.current = _at(1)
+
+    for headers in (env["instructor_headers"], env["ta_headers"]):
+        response = client.get(
+            f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}/queue",
+            headers=headers,
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["session_id"] == env["session_id"]
+        assert body["lane_id"] == env["lane_id"]
+        assert body["lane_order"] == 1
+        assert body["ta_id"] == env["ta_id"]
+        assert body["ta_full_name"] == "TA one"
+        assert body["session_status"] == "active"
+        assert body["slot_duration_mins"] == 15
+        assert body["now"] == _iso(_at(1))
+        assert body["on_break"] is False
+        assert body["break_ends_at"] is None
+        assert body["in_progress_slot_id"] is None
+        assert body["next_unresolved_slot_id"] == env["slots"][0]["id"]
+        assert [slot["id"] for slot in body["slots"]] == [
+            slot["id"] for slot in env["slots"]
+        ]
+        first = body["slots"][0]
+        assert first == {
+            "id": env["slots"][0]["id"],
+            "lane_id": env["lane_id"],
+            "slot_number": 1,
+            "queue_position": 1,
+            "status": "waiting",
+            "scheduled_start": _iso(_at(0)),
+            "estimated_start": _iso(_at(1)),
+            "check_in_time": None,
+            "actual_start": None,
+            "actual_end": None,
+            "requeue_count": 0,
+            "student_id": student["id"],
+            "student_full_name": "Ayesha View",
+            "student_registration_number": "FA23-BCS-Q7-VIEW-A",
+            "student_email": "student.view-a.q7@vivaflow.dev",
+        }
+        second = body["slots"][1]
+        assert second["status"] == "open"
+        assert second["student_id"] is None
+        assert second["student_full_name"] is None
+        assert second["student_registration_number"] is None
+        assert second["student_email"] is None
+
+    second_lane = env["second_ta"]["lane"]
+    other_lane = client.get(
+        f"/api/v1/sessions/{env['session_id']}/lanes/{second_lane['id']}/queue",
+        headers=env["ta_headers"],
+    )
+    assert_error_envelope(other_lane, 404, "lane_not_found")
+    second_ta_own = client.get(
+        f"/api/v1/sessions/{env['session_id']}/lanes/{second_lane['id']}/queue",
+        headers=env["second_ta"]["headers"],
+    )
+    assert second_ta_own.status_code == 200, second_ta_own.text
+    assert second_ta_own.json()["ta_full_name"] == "TA two"
+    second_ta_other = client.get(
+        f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}/queue",
+        headers=env["second_ta"]["headers"],
+    )
+    assert_error_envelope(second_ta_other, 404, "lane_not_found")
+    owner_other_lane = client.get(
+        f"/api/v1/sessions/{env['session_id']}/lanes/{second_lane['id']}/queue",
+        headers=env["instructor_headers"],
+    )
+    assert owner_other_lane.status_code == 200, owner_other_lane.text
+
+    other_instructor_token = None
+    provision_user(
+        now=clock.now(),
+        role="instructor",
+        full_name="Dr Imran Malik",
+        registration_number="STAFF-INS-Q7-B",
+        email="imran.q7@vivaflow.dev",
+        password="other-instructor-pass",
+    )
+    other_instructor_token = login_token(
+        client, "imran.q7@vivaflow.dev", "other-instructor-pass"
+    )
+    other_instructor_headers = auth_headers(other_instructor_token)
+    other_instructor = client.get(
+        f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}/queue",
+        headers=other_instructor_headers,
+    )
+    assert_error_envelope(other_instructor, 404, "session_not_found")
+
+    student_attempt = client.get(
+        f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}/queue",
+        headers=student_headers,
+    )
+    assert_error_envelope(student_attempt, 403, "forbidden")
+    unauth = client.get(
+        f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}/queue"
+    )
+    assert_error_envelope(unauth, 401, "not_authenticated")
+    missing_session = client.get(
+        f"/api/v1/sessions/999999/lanes/{env['lane_id']}/queue",
+        headers=env["instructor_headers"],
+    )
+    assert_error_envelope(missing_session, 404, "session_not_found")
+    missing_lane = client.get(
+        f"/api/v1/sessions/{env['session_id']}/lanes/999999/queue",
+        headers=env["instructor_headers"],
+    )
+    assert_error_envelope(missing_lane, 404, "lane_not_found")
+
+
+def test_student_live_view_shows_own_position_and_no_peer_data(
+    client, clock
+) -> None:
+    env = _bootstrap_lane(client, clock)
+    student_a, student_a_headers = _register_student(
+        client, "live-a", full_name="Private Ayesha"
+    )
+    peer_b, peer_b_headers = _register_student(
+        client, "live-b", full_name="Peer Bilal Secret"
+    )
+    _, peer_c_headers = _register_student(
+        client, "live-c", full_name="Peer Chanda Secret"
+    )
+    _book(client, env["session_id"], env["slots"][1]["id"], student_a_headers)
+    _book(client, env["session_id"], env["slots"][2]["id"], peer_b_headers)
+    _book(client, env["session_id"], env["slots"][3]["id"], peer_c_headers)
+    _activate(client, env["session_id"], env["instructor_headers"], clock)
+    clock.current = _at(1)
+
+    url = f"/api/v1/sessions/{env['session_id']}/me/live"
+    response = client.get(url, headers=student_a_headers)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert set(body) == {
+        "session_id",
+        "lane_id",
+        "position",
+        "estimated_start",
+        "viva_in_progress",
+        "current_projected_end",
+        "on_break",
+        "break_ends_at",
+        "slot",
+    }
+    assert body["session_id"] == env["session_id"]
+    assert body["lane_id"] == env["lane_id"]
+    assert body["position"] == 1
+    assert body["estimated_start"] == _iso(_at(15))
+    assert body["viva_in_progress"] is False
+    assert body["current_projected_end"] is None
+    assert body["on_break"] is False
+    assert body["break_ends_at"] is None
+    assert body["slot"] == {
+        "id": env["slots"][1]["id"],
+        "lane_id": env["lane_id"],
+        "slot_number": 2,
+        "queue_position": 2,
+        "status": "waiting",
+        "scheduled_start": _iso(_at(15)),
+        "estimated_start": _iso(_at(15)),
+        "check_in_time": None,
+        "actual_start": None,
+        "actual_end": None,
+        "requeue_count": 0,
+    }
+    serialized = response.text
+    for hidden in (
+        "Peer Bilal Secret",
+        "Peer Chanda Secret",
+        "Peer Chanda",
+        str(peer_b["id"]),
+        str(peer_b["email"]),
+        peer_b["registration_number"],
+        "student_id",
+        "student_email",
+        "student_full_name",
+        "student_registration_number",
+        "slots",
+        "scores",
+        "feedback",
+    ):
+        assert hidden not in serialized
+
+    outsider, outsider_headers = _register_student(client, "live-none")
+    no_booking = client.get(url, headers=outsider_headers)
+    assert_error_envelope(no_booking, 404, "booking_not_found")
+    missing_session = client.get(
+        "/api/v1/sessions/999999/me/live", headers=outsider_headers
+    )
+    assert_error_envelope(missing_session, 404, "session_not_found")
+    unauth = client.get(url)
+    assert_error_envelope(unauth, 401, "not_authenticated")
+    for headers in (env["ta_headers"], env["instructor_headers"]):
+        staff_attempt = client.get(url, headers=headers)
+        assert_error_envelope(staff_attempt, 403, "forbidden")
+
+    peer_b_view = client.get(url, headers=peer_b_headers)
+    assert peer_b_view.status_code == 200, peer_b_view.text
+    peer_body = peer_b_view.json()
+    assert peer_body["position"] == 2
+    assert peer_body["slot"]["id"] == env["slots"][2]["id"]
+    assert "Private Ayesha" not in peer_b_view.text
+    assert student_a["id"] != peer_b["id"]

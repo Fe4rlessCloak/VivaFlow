@@ -330,3 +330,4 @@ class Slot(TimestampMixin, Base):
 
     session: Mapped[EvaluationSession] = relationship(back_populates="slots")
     lane: Mapped[Lane] = relationship(back_populates="slots")
+    student: Mapped[User | None] = relationship(foreign_keys=[student_id])
