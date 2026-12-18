@@ -3,7 +3,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Query
 
 from app.api.deps import DbSession, Now, require_roles
-from app.models.session import SessionStatus, Slot, SlotStatus
+from app.models.session import Slot
 from app.models.user import Role, User
 from app.schemas.evaluation import CompleteEvaluationRequest
 from app.schemas.queue import (
