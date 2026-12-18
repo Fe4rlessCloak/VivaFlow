@@ -211,7 +211,7 @@ erDiagram
   by the API. Live Breaks (`break_type = 'live'`) carry `status`, `actor_id`
   and `note`; a partial unique index (`uq_lane_breaks_one_open_live`) allows
   at most one `pending`/`active` live Break per Lane.
-- **Slot** belongs to exactly one Lane and one Session. Booking status
+- **Slot** belongs to exactly one Lane and one Session. Slot status
   transitions are enforced by the API and check constraint. Unique
   constraints: `(lane_id, slot_number)` and a partial unique index
   `uq_slots_session_student` on `(session_id, student_id) WHERE student_id IS
@@ -221,13 +221,14 @@ erDiagram
   Lane's fixed booked grid.
 - **Slot → Evaluation** is optional one-to-one (`uq_evaluations_slot_id`).
   Draft scoring creates or updates the Evaluation while `finalized_at IS
-  NULL`; completing the viva finalizes it in the same transaction.
+  NULL`; completing the Slot finalizes it in the same transaction.
 - **Evaluation → Criterion Score** is one-to-many, unique on
   `(evaluation_id, criterion_id)`. **Rubric Criterion → Criterion Score** is
   one-to-many. **Rubric Criteria** belong to a Session; API validation
   requires weights to total exactly 100% at publish.
 - **Queue Events** reference a Session, Lane, optional Slot and optional
-  User actor (`NULL` = system actor for the lazy no-show sweep). They are
+  User actor (`NULL` = system actor for the lazy no-show sweep and natural
+  live-Break expiry). They are
   append-only: there is no `updated_at` and no update/delete API.
 - **Score Audit Logs** reference an Evaluation, the acting User, an optional
   Rubric Criterion (for `criterion_score` entries), and store previous/new

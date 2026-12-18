@@ -847,7 +847,7 @@ def test_complete_rejected_while_booked_slot_is_not_terminal(
     )
     assert error["message"] == (
         "Evaluation Session cannot be completed while booked Slots are not "
-        "terminal or a viva is in progress."
+        "terminal or a Slot is in progress."
     )
     read = client.get(
         f"/api/v1/sessions/{session_id}", headers=instructor_headers

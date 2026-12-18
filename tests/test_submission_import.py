@@ -207,6 +207,19 @@ def _upload_csv(
     )
 
 
+def _upload_plain_text(
+    client,
+    session_id: int,
+    headers: dict[str, str],
+    csv_text: str,
+):
+    return client.post(
+        f"/api/v1/sessions/{session_id}/submission-imports",
+        headers={**headers, "Content-Type": "text/csv"},
+        content=csv_text.encode("utf-8"),
+    )
+
+
 def test_instructor_uploads_csv_applies_submission_time_and_persists_import_event(
     client, clock
 ) -> None:
@@ -596,12 +609,12 @@ def test_import_permissions_and_draft_gating(client, clock) -> None:
     upload_url = f"/api/v1/sessions/{env['session_id']}/submission-imports"
 
     assert_error_envelope(
-        client.post(upload_url, headers=env["instructor_headers"], json={"csv": csv_text}),
+        _upload_plain_text(client, env["session_id"], env["instructor_headers"], csv_text),
         409,
         "submission_import_not_allowed",
     )
     assert_error_envelope(
-        client.post(upload_url, headers=env["ta_headers"], json={"csv": csv_text}),
+        _upload_plain_text(client, env["session_id"], env["ta_headers"], csv_text),
         409,
         "submission_import_not_allowed",
     )
@@ -611,14 +624,14 @@ def test_import_permissions_and_draft_gating(client, clock) -> None:
         (student_headers, 403, "forbidden"),
     ):
         assert_error_envelope(
-            client.post(
-                upload_url, headers=blocked_headers, json={"csv": csv_text}
+            _upload_plain_text(
+                client, env["session_id"], blocked_headers, csv_text
             ),
             status_code,
             code,
         )
     assert_error_envelope(
-        client.post(upload_url, json={"csv": csv_text}),
+        _upload_plain_text(client, env["session_id"], {}, csv_text),
         401,
         "not_authenticated",
     )
@@ -639,8 +652,8 @@ def test_import_permissions_and_draft_gating(client, clock) -> None:
     slot_id = slots[0]["id"]
     _book(client, env["session_id"], slot_id, student_headers)
 
-    uploaded = client.post(
-        upload_url, headers=env["ta_headers"], json={"csv": csv_text}
+    uploaded = _upload_plain_text(
+        client, env["session_id"], env["ta_headers"], csv_text
     )
     assert uploaded.status_code == 201, uploaded.text
     import_body = uploaded.json()
@@ -681,19 +694,21 @@ def test_import_permissions_and_draft_gating(client, clock) -> None:
         client.get(upload_url), 401, "not_authenticated"
     )
     assert_error_envelope(
-        client.post(
-            upload_url,
-            headers=unassigned_ta_headers,
-            json={"csv": csv_text},
+        _upload_plain_text(
+            client,
+            env["session_id"],
+            unassigned_ta_headers,
+            csv_text,
         ),
         404,
         "session_not_found",
     )
     assert_error_envelope(
-        client.post(
-            upload_url,
-            headers=other_instructor_headers,
-            json={"csv": csv_text},
+        _upload_plain_text(
+            client,
+            env["session_id"],
+            other_instructor_headers,
+            csv_text,
         ),
         404,
         "session_not_found",
@@ -706,8 +721,8 @@ def test_import_rejected_when_completed_but_history_remains_readable(
     env = _bootstrap(client, clock)
     upload_url = f"/api/v1/sessions/{env['session_id']}/submission-imports"
     csv_text = "reg_no,submitted_at\n"
-    first = client.post(
-        upload_url, headers=env["instructor_headers"], json={"csv": csv_text}
+    first = _upload_plain_text(
+        client, env["session_id"], env["instructor_headers"], csv_text
     )
     assert first.status_code == 201, first.text
     first_body = first.json()
@@ -725,8 +740,8 @@ def test_import_rejected_when_completed_but_history_remains_readable(
     )
     assert completed.status_code == 200, completed.text
 
-    blocked = client.post(
-        upload_url, headers=env["instructor_headers"], json={"csv": csv_text}
+    blocked = _upload_plain_text(
+        client, env["session_id"], env["instructor_headers"], csv_text
     )
     assert_error_envelope(blocked, 409, "submission_import_not_allowed")
     history = client.get(upload_url, headers=env["instructor_headers"])
@@ -740,7 +755,7 @@ def test_import_rejected_when_completed_but_history_remains_readable(
     assert detail.json() == first_body
 
 
-def test_import_accepts_plain_text_and_json_upload_shapes(
+def test_import_accepts_plain_text_and_rejects_json_envelope(
     client, clock
 ) -> None:
     env = _bootstrap(client, clock)
@@ -749,16 +764,14 @@ def test_import_accepts_plain_text_and_json_upload_shapes(
     _book(client, env["session_id"], slot_id, student_headers)
     upload_url = f"/api/v1/sessions/{env['session_id']}/submission-imports"
 
-    plain = client.post(
-        upload_url,
-        headers={
-            **env["instructor_headers"],
-            "Content-Type": "text/csv",
-        },
-        content=(
+    plain = _upload_plain_text(
+        client,
+        env["session_id"],
+        env["instructor_headers"],
+        (
             "reg_no,submitted_at\n"
             "FA23-BCS-Q11-SHAPES,2026-01-20T09:15:00Z\n"
-        ).encode("utf-8"),
+        ),
     )
     assert plain.status_code == 201, plain.text
     plain_body = plain.json()
@@ -776,15 +789,13 @@ def test_import_accepts_plain_text_and_json_upload_shapes(
             )
         },
     )
-    assert as_json.status_code == 201, as_json.text
-    json_body = as_json.json()
-    assert json_body["original_filename"] is None
-    assert json_body["rows"][0]["outcome"] == "applied"
-    assert json_body["rows"][0]["parsed_submitted_at"] == "2026-01-20T09:30:00Z"
+    assert_error_envelope(
+        as_json, 422, "invalid_submission_import_payload"
+    )
 
     session = _read_session(client, env["session_id"], env["instructor_headers"])
     slot = next(item for item in session["slots"] if item["id"] == slot_id)
-    assert slot["submission_time"] == "2026-01-20T09:30:00Z"
+    assert slot["submission_time"] == "2026-01-20T09:15:00Z"
 
     missing_file = client.post(
         upload_url,

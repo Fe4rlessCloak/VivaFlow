@@ -1,4 +1,3 @@
-import json
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -44,29 +43,10 @@ async def _extract_csv(request: Request) -> tuple[str, str | None]:
                 "Multipart 'file' field must contain a CSV file."
             )
     elif content_type.startswith("application/json"):
-        raw_body = await request.body()
-        try:
-            payload = json.loads(raw_body.decode("utf-8-sig"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise import_service.invalid_import_payload(
-                "Submission Import JSON body could not be parsed."
-            ) from exc
-        if not isinstance(payload, dict):
-            raise import_service.invalid_import_payload(
-                "Submission Import JSON body must be an object with a 'csv' "
-                "string."
-            )
-        csv_value = payload.get("csv")
-        if csv_value is None:
-            csv_value = payload.get("content")
-        if not isinstance(csv_value, str):
-            raise import_service.invalid_import_payload(
-                "Submission Import JSON body must include a 'csv' string."
-            )
-        filename = payload.get("filename")
-        if not isinstance(filename, str) or not filename:
-            filename = None
-        return csv_value, filename
+        raise import_service.invalid_import_payload(
+            "Submission Import accepts a multipart 'file' or plain-text CSV "
+            "body, not a JSON envelope."
+        )
     else:
         raw = await request.body()
         filename = None

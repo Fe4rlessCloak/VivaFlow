@@ -664,10 +664,10 @@ def test_manual_no_show_override_records_event_and_permissions(
         headers=env["instructor_headers"],
         json={"reason": "Again"},
     )
-    assert_error_envelope(repeat, 409, "slot_not_waiting")
+    assert_error_envelope(repeat, 409, "slot_not_markable_no_show")
 
 
-def test_manual_requeue_override_moves_slot_and_records_manual_event(
+def test_manual_requeue_override_moves_slot_and_records_requeue_event(
     client, clock
 ) -> None:
     env = _bootstrap_lane(client, clock, end_minutes=120)
@@ -692,7 +692,7 @@ def test_manual_requeue_override_moves_slot_and_records_manual_event(
 
     events = _events(client, env)
     assert len(events) == 1
-    assert events[0]["event_type"] == "manual_override"
+    assert events[0]["event_type"] == "requeue"
     assert events[0]["actor_id"] == env["ta_id"]
     assert events[0]["reason"] == "TA moved student later"
     assert events[0]["delta_minutes"] == 45
@@ -738,12 +738,117 @@ def test_manual_requeue_rejects_no_fit_and_non_waiting_states(
     )
     assert_error_envelope(checked_in, 409, "slot_not_waiting")
 
-    mark_checked_in = client.post(
-        f"/api/v1/sessions/{env['session_id']}/slots/{second_id}/no-show",
-        headers=env["instructor_headers"],
-        json={"reason": "Try mark checked in"},
+
+def test_manual_no_show_from_checked_in_then_reinstate_allows_fresh_check_in(
+    client, clock
+) -> None:
+    env = _bootstrap_lane(client, clock, end_minutes=120)
+    student, student_headers = _register(client, "manual-checked-in")
+    slot_id = env["slots"][0]["id"]
+    _book(client, env, slot_id, student_headers)
+    _activate(client, env, clock)
+    clock.current = _at(1)
+    checked = client.post(
+        f"/api/v1/sessions/{env['session_id']}/slots/{slot_id}/check-in",
+        headers=student_headers,
     )
-    assert_error_envelope(mark_checked_in, 409, "slot_not_waiting")
+    assert checked.status_code == 200, checked.text
+    assert checked.json()["check_in_time"] == _iso(_at(1))
+
+    base = f"/api/v1/sessions/{env['session_id']}/slots/{slot_id}"
+    marked = client.post(
+        f"{base}/no-show",
+        headers=env["ta_headers"],
+        json={"reason": "Present but left before viva"},
+    )
+    assert marked.status_code == 200, marked.text
+    marked_body = marked.json()
+    assert marked_body["status"] == "no_show"
+    assert marked_body["estimated_start"] is None
+
+    clock.current = _at(2)
+    reinstated = client.post(
+        f"{base}/reinstate",
+        headers=env["instructor_headers"],
+        json={"reason": "Student returned"},
+    )
+    assert reinstated.status_code == 200, reinstated.text
+    reinstated_body = reinstated.json()
+    assert reinstated_body["status"] == "waiting"
+    assert reinstated_body["check_in_time"] is None
+    assert reinstated_body["estimated_start"] == _iso(_at(2))
+
+    clock.current = _at(3)
+    rechecked = client.post(
+        f"/api/v1/sessions/{env['session_id']}/slots/{slot_id}/check-in",
+        headers=student_headers,
+    )
+    assert rechecked.status_code == 200, rechecked.text
+    rechecked_body = rechecked.json()
+    assert rechecked_body["status"] == "checked_in"
+    assert rechecked_body["check_in_time"] == _iso(_at(3))
+
+    events = _events(client, env)
+    assert [
+        (event["event_type"], event["actor_id"]) for event in events
+    ] == [
+        ("check_in", student["id"]),
+        ("no_show_manual", env["ta_id"]),
+        ("reinstate", env["instructor_id"]),
+        ("check_in", student["id"]),
+    ]
+
+
+def test_manual_no_show_rejects_in_progress_and_completed_slots(
+    client, clock
+) -> None:
+    env = _bootstrap_lane(client, clock, end_minutes=120)
+    _, student_headers = _register(client, "noshow-states")
+    slot_id = env["slots"][0]["id"]
+    _book(client, env, slot_id, student_headers)
+    _activate(client, env, clock)
+    clock.current = _at(1)
+    assert client.post(
+        f"/api/v1/sessions/{env['session_id']}/slots/{slot_id}/check-in",
+        headers=student_headers,
+    ).status_code == 200
+    clock.current = _at(2)
+    assert client.post(
+        f"/api/v1/sessions/{env['session_id']}/slots/{slot_id}/start",
+        headers=env["ta_headers"],
+    ).status_code == 200
+    base = f"/api/v1/sessions/{env['session_id']}/slots/{slot_id}"
+    in_progress = client.post(
+        f"{base}/no-show",
+        headers=env["ta_headers"],
+        json={"reason": "Still in progress"},
+    )
+    error = assert_error_envelope(
+        in_progress, 409, "slot_not_markable_no_show"
+    )
+    assert "waiting or checked-in" in error["message"]
+    completed = client.post(
+        f"{base}/complete",
+        headers=env["ta_headers"],
+        json={
+            "criterion_scores": [
+                {
+                    "criterion_id": env["criterion_id"],
+                    "awarded_score": 8,
+                }
+            ]
+        },
+    )
+    assert completed.status_code == 200, completed.text
+    clock.current = _at(20)
+    after_completed = client.post(
+        f"{base}/no-show",
+        headers=env["ta_headers"],
+        json={"reason": "Already completed"},
+    )
+    assert_error_envelope(
+        after_completed, 409, "slot_not_markable_no_show"
+    )
 
 
 def test_manual_reinstate_override_restores_terminal_no_show(

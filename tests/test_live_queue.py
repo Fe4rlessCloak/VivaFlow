@@ -464,6 +464,110 @@ def test_staff_lane_queue_view_lists_slots_with_identities_and_is_scoped(
     assert_error_envelope(missing_lane, 404, "lane_not_found")
 
 
+def test_live_queue_reads_require_active_session(client, clock) -> None:
+    env = _bootstrap_lane(client, clock)
+    _, student_headers = _register_student(client, "gate-open")
+    _book(client, env["session_id"], env["slots"][0]["id"], student_headers)
+    queue_url = (
+        f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}/queue"
+    )
+    events_url = (
+        f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}/queue-events"
+    )
+    live_url = f"/api/v1/sessions/{env['session_id']}/me/live"
+
+    for url, headers in (
+        (queue_url, env["instructor_headers"]),
+        (queue_url, env["ta_headers"]),
+        (events_url, env["instructor_headers"]),
+        (live_url, student_headers),
+    ):
+        response = client.get(url, headers=headers)
+        assert_error_envelope(response, 409, "session_not_active")
+
+    draft = client.post(
+        "/api/v1/sessions",
+        headers=env["instructor_headers"],
+        json=session_payload(
+            title="Draft queue read",
+            start_time=_iso(_at(0)),
+            end_time=_iso(_at(30)),
+            submission_deadline=_iso(_at(-60)),
+        ),
+    )
+    assert draft.status_code == 201, draft.text
+    draft_lane = client.post(
+        f"/api/v1/sessions/{draft.json()['id']}/lanes",
+        headers=env["instructor_headers"],
+        json={"ta_id": env["ta_id"]},
+    )
+    assert draft_lane.status_code == 201, draft_lane.text
+    draft_queue = client.get(
+        f"/api/v1/sessions/{draft.json()['id']}/lanes/{draft_lane.json()['id']}/queue",
+        headers=env["instructor_headers"],
+    )
+    assert_error_envelope(draft_queue, 409, "session_not_active")
+
+
+def test_completed_session_queue_reads_are_rejected_without_mutating(
+    client, clock
+) -> None:
+    env = _bootstrap_lane(client, clock, end_minutes=15)
+    _, student_headers = _register_student(client, "gate-completed")
+    slot_id = env["slots"][0]["id"]
+    _book(client, env["session_id"], slot_id, student_headers)
+    _activate(client, env["session_id"], env["instructor_headers"], clock)
+    clock.current = _at(1)
+    marked = client.post(
+        f"/api/v1/sessions/{env['session_id']}/slots/{slot_id}/no-show",
+        headers=env["ta_headers"],
+        json={"reason": "Absent"},
+    )
+    assert marked.status_code == 200, marked.text
+    clock.current = _at(2)
+    completed = client.post(
+        f"/api/v1/sessions/{env['session_id']}/complete",
+        headers=env["instructor_headers"],
+    )
+    assert completed.status_code == 200, completed.text
+
+    before_session = client.get(
+        f"/api/v1/sessions/{env['session_id']}",
+        headers=env["instructor_headers"],
+    ).json()
+    before_slot = next(
+        slot for slot in before_session["slots"] if slot["id"] == slot_id
+    )
+    queue_url = (
+        f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}/queue"
+    )
+    events_url = (
+        f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}/queue-events"
+    )
+    live_url = f"/api/v1/sessions/{env['session_id']}/me/live"
+
+    clock.current = _at(30)
+    for url, headers in (
+        (queue_url, env["instructor_headers"]),
+        (events_url, env["ta_headers"]),
+        (live_url, student_headers),
+    ):
+        response = client.get(url, headers=headers)
+        assert_error_envelope(response, 409, "session_not_active")
+
+    after_session = client.get(
+        f"/api/v1/sessions/{env['session_id']}",
+        headers=env["instructor_headers"],
+    ).json()
+    after_slot = next(
+        slot for slot in after_session["slots"] if slot["id"] == slot_id
+    )
+    assert after_session["status"] == "completed"
+    assert after_session["updated_at"] == before_session["updated_at"]
+    assert after_slot["estimated_start"] == before_slot["estimated_start"]
+    assert after_slot["updated_at"] == before_slot["updated_at"]
+
+
 def test_student_live_view_shows_own_position_and_no_peer_data(
     client, clock
 ) -> None:
@@ -492,7 +596,7 @@ def test_student_live_view_shows_own_position_and_no_peer_data(
         "lane_id",
         "position",
         "estimated_start",
-        "viva_in_progress",
+        "slot_in_progress",
         "current_projected_end",
         "on_break",
         "break_ends_at",
@@ -504,7 +608,7 @@ def test_student_live_view_shows_own_position_and_no_peer_data(
     assert body["lane_id"] == env["lane_id"]
     assert body["position"] == 1
     assert body["estimated_start"] == _iso(_at(15))
-    assert body["viva_in_progress"] is False
+    assert body["slot_in_progress"] is False
     assert body["current_projected_end"] is None
     assert body["on_break"] is False
     assert body["break_ends_at"] is None
@@ -541,7 +645,7 @@ def test_student_live_view_shows_own_position_and_no_peer_data(
 
     outsider, outsider_headers = _register_student(client, "live-none")
     no_booking = client.get(url, headers=outsider_headers)
-    assert_error_envelope(no_booking, 404, "booking_not_found")
+    assert_error_envelope(no_booking, 404, "slot_not_booked")
     missing_session = client.get(
         "/api/v1/sessions/999999/me/live", headers=outsider_headers
     )
@@ -623,7 +727,7 @@ def test_start_marks_in_progress_and_records_event_with_projection(
     )
     assert live.status_code == 200, live.text
     live_body = live.json()
-    assert live_body["viva_in_progress"] is True
+    assert live_body["slot_in_progress"] is True
     assert live_body["current_projected_end"] == _iso(_at(17))
     assert live_body["position"] == 1
     assert live_body["slot"]["status"] == "in_progress"
@@ -727,7 +831,7 @@ def test_start_guards_unchecked_not_next_in_progress_non_active_and_scope(
     in_progress_attempt = _start(
         client, env["session_id"], second_slot_id, env["ta_headers"]
     )
-    assert_error_envelope(in_progress_attempt, 409, "viva_in_progress")
+    assert_error_envelope(in_progress_attempt, 409, "slot_in_progress")
     events = client.get(
         f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}/queue-events",
         headers=env["ta_headers"],
@@ -815,7 +919,7 @@ def test_complete_marks_completed_recalculates_and_records_event(
     assert live_b.status_code == 200, live_b.text
     live_b_body = live_b.json()
     assert live_b_body["position"] == 1
-    assert live_b_body["viva_in_progress"] is False
+    assert live_b_body["slot_in_progress"] is False
     assert live_b_body["current_projected_end"] is None
     assert live_b_body["estimated_start"] == _iso(_at(20))
     live_a = client.get(
@@ -1081,7 +1185,7 @@ def test_ripple_overrun_pushes_downstream_waiting_etas_and_recalculates(
     live_b_body = live_b.json()
     assert live_b_body["position"] == 1
     assert live_b_body["estimated_start"] == _iso(_at(25))
-    assert live_b_body["viva_in_progress"] is False
+    assert live_b_body["slot_in_progress"] is False
     assert live_b_body["current_projected_end"] is None
 
 
@@ -1292,7 +1396,7 @@ def test_in_progress_projection_tracks_now_and_persists_on_read(
         headers=student_b_headers,
     )
     assert live_b.status_code == 200, live_b.text
-    assert live_b.json()["viva_in_progress"] is True
+    assert live_b.json()["slot_in_progress"] is True
     assert live_b.json()["current_projected_end"] == _iso(_at(20))
     assert live_b.json()["position"] == 2
     assert live_b.json()["estimated_start"] == _iso(_at(20))
@@ -1452,7 +1556,7 @@ def test_concurrent_start_of_same_slot_has_exactly_one_winner(
     statuses = sorted(response.status_code for response in responses)
     assert statuses == [200, 409]
     loser = next(response for response in responses if response.status_code == 409)
-    assert_error_envelope(loser, 409, "viva_in_progress")
+    assert_error_envelope(loser, 409, "slot_in_progress")
     events = client.get(
         f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}/queue-events",
         headers=env["instructor_headers"],

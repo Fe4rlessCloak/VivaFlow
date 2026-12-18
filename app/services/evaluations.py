@@ -19,21 +19,23 @@ from app.models.session import (
     Slot,
     SlotStatus,
 )
-from app.models.user import Role, User
-from app.services.live_queue import (
-    booking_not_found,
+from app.models.user import User
+from app.services.access import (
+    get_owned_session,
+    get_session,
+    require_instructor,
     resolve_staff_slot_context,
     session_not_active,
-    session_not_found,
+    slot_not_booked,
     slot_not_found,
-    slot_not_in_progress,
 )
+from app.services.queue_errors import slot_not_in_progress
 from app.services.scoring import (
     HUNDRED,
     ZERO,
+    WeightedCriterionScore,
     compute_final_score,
     compute_weighted_raw_score,
-    quantize_awarded_score,
     round_score,
     select_late_penalty_percent,
 )
@@ -83,7 +85,7 @@ def incomplete_evaluation(missing_criterion_ids: list[int]) -> AppError:
     return AppError(
         409,
         "incomplete_evaluation",
-        "Every Rubric Criterion must be scored before completing the viva.",
+        "Every Rubric Criterion must be scored before completing the Slot.",
         details={"missing_criterion_ids": missing_criterion_ids},
     )
 
@@ -173,7 +175,7 @@ def _validate_score_entries(
             raise criterion_score_out_of_range(
                 criterion_id, value, criterion.max_score
             )
-        validated[criterion_id] = quantize_awarded_score(value)
+        validated[criterion_id] = round_score(value)
     return validated
 
 
@@ -344,7 +346,7 @@ def finalize_evaluation_for_completion(
             raise criterion_score_out_of_range(
                 criterion_id, value, criterion.max_score
             )
-        combined[criterion_id] = quantize_awarded_score(value)
+        combined[criterion_id] = round_score(value)
     combined.update(incoming)
 
     missing = [
@@ -357,10 +359,10 @@ def finalize_evaluation_for_completion(
 
     raw_weighted_score = compute_weighted_raw_score(
         [
-            (
-                combined[criterion.id],
-                criterion.max_score,
-                criterion.weight_percent,
+            WeightedCriterionScore(
+                awarded_score=combined[criterion.id],
+                max_score=criterion.max_score,
+                weight_percent=criterion.weight_percent,
             )
             for criterion in criteria
         ]
@@ -451,17 +453,10 @@ def _resolve_owner_slot(
     slot_id: int,
     actor: User,
 ) -> tuple[EvaluationSession, Slot]:
-    session = db.get(EvaluationSession, session_id)
-    if session is None:
-        raise session_not_found()
-    if Role(actor.role) != Role.INSTRUCTOR:
-        raise AppError(
-            403,
-            "forbidden",
-            "You do not have permission to perform this action.",
-        )
-    if session.instructor_id != actor.id:
-        raise session_not_found()
+    require_instructor(
+        actor, message="You do not have permission to perform this action."
+    )
+    session = get_owned_session(db, session_id, actor)
     slot = db.scalar(
         select(Slot).where(
             Slot.id == slot_id,
@@ -521,7 +516,7 @@ def correct_finalized_evaluation(
             raise criterion_score_out_of_range(
                 criterion_id, value, criterion.max_score
             )
-        old_scores[criterion_id] = quantize_awarded_score(value)
+        old_scores[criterion_id] = round_score(value)
 
     incoming = _validate_score_entries(
         criteria_by_id, criterion_scores or []
@@ -584,10 +579,10 @@ def correct_finalized_evaluation(
     if score_changed:
         new_raw = compute_weighted_raw_score(
             [
-                (
-                    merged[criterion.id],
-                    criterion.max_score,
-                    criterion.weight_percent,
+                WeightedCriterionScore(
+                    awarded_score=merged[criterion.id],
+                    max_score=criterion.max_score,
+                    weight_percent=criterion.weight_percent,
                 )
                 for criterion in criteria
             ]
@@ -602,10 +597,10 @@ def correct_finalized_evaluation(
         if effective_raw is None:
             effective_raw = compute_weighted_raw_score(
                 [
-                    (
-                        old_scores[criterion.id],
-                        criterion.max_score,
-                        criterion.weight_percent,
+                    WeightedCriterionScore(
+                        awarded_score=old_scores[criterion.id],
+                        max_score=criterion.max_score,
+                        weight_percent=criterion.weight_percent,
                     )
                     for criterion in criteria
                 ]
@@ -753,9 +748,7 @@ def get_student_evaluation(
     session_id: int,
     student: User,
 ) -> EvaluationDetail:
-    session = db.get(EvaluationSession, session_id)
-    if session is None:
-        raise session_not_found()
+    session = get_session(db, session_id)
     slot = db.scalar(
         select(Slot).where(
             Slot.session_id == session.id,
@@ -763,7 +756,7 @@ def get_student_evaluation(
         )
     )
     if slot is None:
-        raise booking_not_found()
+        raise slot_not_booked()
     evaluation = db.scalar(
         select(Evaluation).where(Evaluation.slot_id == slot.id)
     )

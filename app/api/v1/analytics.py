@@ -9,6 +9,7 @@ from app.schemas.analytics import (
     TAConsistencyViewRead,
 )
 from app.services import analytics as analytics_service
+from app.services import grade_export as grade_export_service
 
 router = APIRouter(prefix="/sessions", tags=["analytics"])
 
@@ -52,7 +53,7 @@ def export_session_grades(
     db: DbSession,
     current_user: InstructorUser,
 ) -> Response:
-    export = analytics_service.build_grade_export(
+    export = grade_export_service.build_grade_export(
         db,
         session_id=session_id,
         user=current_user,

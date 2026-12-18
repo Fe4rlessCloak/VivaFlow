@@ -3,9 +3,9 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Query
 
 from app.api.deps import DbSession, Now, require_roles
-from app.models.session import SessionStatus, Slot, SlotStatus
+from app.models.session import Slot
 from app.models.user import Role, User
-from app.schemas.evaluation import CompleteVivaRequest
+from app.schemas.evaluation import CompleteEvaluationRequest
 from app.schemas.queue import (
     LaneQueueRead,
     LiveBreakCreate,
@@ -33,7 +33,7 @@ def _staff_slot_read(slot: Slot) -> StaffQueueSlotRead:
         lane_id=slot.lane_id,
         slot_number=slot.slot_number,
         queue_position=slot.queue_position,
-        status=SlotStatus(slot.status),
+        status=slot.status_enum,
         scheduled_start=slot.scheduled_start,
         estimated_start=slot.estimated_start,
         check_in_time=slot.check_in_time,
@@ -74,7 +74,7 @@ def check_in(
     "/{session_id}/slots/{slot_id}/start",
     response_model=SlotRead,
 )
-def start_viva(
+def start_slot(
     session_id: int,
     slot_id: int,
     db: DbSession,
@@ -95,13 +95,13 @@ def start_viva(
     "/{session_id}/slots/{slot_id}/complete",
     response_model=SlotRead,
 )
-def complete_viva(
+def complete_slot(
     session_id: int,
     slot_id: int,
     db: DbSession,
     now: Now,
     current_user: StaffUser,
-    payload: CompleteVivaRequest | None = None,
+    payload: CompleteEvaluationRequest | None = None,
 ) -> SlotRead:
     score_inputs: list[ScoreInput] | None = None
     if payload is not None and payload.criterion_scores is not None:
@@ -152,7 +152,7 @@ def read_lane_queue(
         lane_order=snapshot.lane.lane_order,
         ta_id=snapshot.lane.ta_id,
         ta_full_name=snapshot.lane.ta.full_name,
-        session_status=SessionStatus(snapshot.session.status),
+        session_status=snapshot.session.status_enum,
         slot_duration_mins=snapshot.session.slot_duration_mins,
         now=snapshot.now,
         on_break=snapshot.on_break,
@@ -187,7 +187,7 @@ def read_student_live_view(
         lane_id=snapshot.lane.id,
         position=snapshot.position,
         estimated_start=snapshot.estimated_start,
-        viva_in_progress=snapshot.viva_in_progress,
+        slot_in_progress=snapshot.slot_in_progress,
         current_projected_end=snapshot.current_projected_end,
         on_break=snapshot.on_break,
         break_ends_at=snapshot.break_ends_at,

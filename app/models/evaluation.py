@@ -41,7 +41,7 @@ class Evaluation(TimestampMixin, Base):
     """The single assessment record for a Slot (1:1).
 
     Draft scoring stores criterion scores and feedback before ``finalized_at``
-    is set. Completing the viva finalizes the row with the weighted totals and
+    is set. Completing the Slot finalizes the row with the weighted totals and
     late-penalty fields. Penalty fields stay neutral (0% / not applied) until
     the Late Penalty / Submission Import workflow computes them.
     """

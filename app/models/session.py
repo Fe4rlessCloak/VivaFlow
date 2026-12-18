@@ -54,6 +54,17 @@ class SlotStatus(str, Enum):
     NO_SHOW = "no_show"
 
 
+UNRESOLVED_SLOT_STATUS_VALUES = (
+    SlotStatus.WAITING.value,
+    SlotStatus.CHECKED_IN.value,
+    SlotStatus.IN_PROGRESS.value,
+)
+TERMINAL_SLOT_STATUS_VALUES = (
+    SlotStatus.COMPLETED.value,
+    SlotStatus.NO_SHOW.value,
+)
+
+
 class EvaluationSession(TimestampMixin, Base):
     __tablename__ = "evaluation_sessions"
     __table_args__ = (
@@ -134,6 +145,10 @@ class EvaluationSession(TimestampMixin, Base):
         cascade="all, delete-orphan",
         order_by="Slot.lane_id, Slot.slot_number",
     )
+
+    @property
+    def status_enum(self) -> SessionStatus:
+        return SessionStatus(self.status)
 
     @property
     def rubric_weight_total(self) -> Decimal:
@@ -306,6 +321,10 @@ class LaneBreak(TimestampMixin, Base):
 
     lane: Mapped[Lane] = relationship(back_populates="breaks")
 
+    @property
+    def status_enum(self) -> LiveBreakStatus | None:
+        return LiveBreakStatus(self.status) if self.status is not None else None
+
 
 class Slot(TimestampMixin, Base):
     __tablename__ = "slots"
@@ -394,3 +413,7 @@ class Slot(TimestampMixin, Base):
     session: Mapped[EvaluationSession] = relationship(back_populates="slots")
     lane: Mapped[Lane] = relationship(back_populates="slots")
     student: Mapped[User | None] = relationship(foreign_keys=[student_id])
+
+    @property
+    def status_enum(self) -> SlotStatus:
+        return SlotStatus(self.status)

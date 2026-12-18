@@ -11,7 +11,7 @@ export.
 Related documents:
 - [ER diagram](docs/er-diagram.md) — matches the implemented SQLAlchemy models / Alembic migrations
 - [Design justification note](docs/design-justification.md) — decisions and trade-offs linked to ADRs/prototype
-- [Viva notes](docs/viva-notes.md) — plain-language guide, likely questions, build status
+- [Plain-language project notes](docs/viva-notes.md) — plain-language guide, likely questions, build status
 - [Glossary](GLOSSARY.md) and [ADRs](docs/adr/)
 
 ---
@@ -214,7 +214,7 @@ database:
 3. Truncates tables between tests.
 4. Overrides the `get_now` dependency with a controllable fake clock (no sleeps) and
    the RNG dependency where deterministic Auto-assign ordering is needed.
-5. Exercises concurrent booking/queue behavior with parallel HTTP requests against
+5. Exercises concurrent Slot booking/queue behavior with parallel HTTP requests against
    real PostgreSQL.
 
 **Warning:** the test harness wipes the database named in `TEST_DATABASE_URL`; never
@@ -241,17 +241,28 @@ app/
   services/
     accounts.py           Normalized account provisioning / seed
     demo_seed.py          Idempotent demo dataset seed
+    access.py             Shared session/Lane/Slot lookup + role/ownership guards
     scheduling.py         Deterministic Lane Slot generator + Breaks
+    session_config.py     Draft/lifecycle guards and publish/Break validation
     bookings.py           Self-booking, cancel/rebook, manual assignment
     auto_assign.py        List-based random Auto-assign with report
     queue_engine.py       Pure Hybrid Ripple ETA projection
-    live_queue.py         Check-in/start/complete, live Breaks, sweep, overrides
+    queue_projection.py   Lane projection glue + staff/student live read views
+    queue_transitions.py  Check-in, start and complete transitions
+    queue_events.py       Append-only Queue Event recording and reads
+    queue_overrides.py    Manual No-show, Re-queue and reinstate overrides
+    queue_errors.py       Stable live-queue transition errors
+    live_breaks.py        Live Break lifecycle, expiry events and view state
+    no_show_sweep.py      Lazy No-show sweep and Re-queue planning
+    live_queue.py         Public facade re-exporting the queue modules
     scoring.py            Weighted total + Late Penalty math (Decimal)
     evaluations.py        Draft/finalized scoring, corrections, audit logs
     submission_imports.py CSV parsing, per-row report, timestamp application
-    analytics.py          Session analytics, TA Consistency View, CSV export
-  api/v1/                 Route modules: auth, sessions, bookings, queue,
-                          evaluations, submission_imports, analytics, health
+    analytics.py          Session analytics + TA Consistency View
+    grade_export.py       CSV grade export for owned sessions
+  api/v1/                 Route modules: auth, students, sessions, rubric, lanes,
+                          bookings, queue, evaluations, submission_imports,
+                          analytics, health
 alembic/versions/         Migrations 0001–0010
 docs/                     Proposal, ADRs, ER diagram, design justification, viva notes
 tests/                    pytest HTTP-seam suite against real PostgreSQL
@@ -271,9 +282,9 @@ Slots/Evaluations; TAs only on sessions whose Lane is assigned to them; instruct
 only on sessions they own (they may act on any Lane in an owned session).
 
 **Session lifecycle:** `draft → open → active → completed` (forward-only, manual by the
-owning instructor). `open` allows booking changes and Submission Import; `active`
-allows Check-in, queue/scoring, live Breaks, analytics; `completed` is read-only
-analytics/export. Draft-only configuration freezes at publish.
+owning instructor). `open` allows Slot booking/assignment changes and Submission
+Import; `active` allows Check-in, queue/scoring, live Breaks, analytics; `completed`
+is read-only analytics/export. Live queue read endpoints require `active`.
 
 ### Error envelope
 
@@ -303,8 +314,9 @@ All error responses use one stable shape:
   `session_not_open`, `session_not_draft`, `session_not_active`,
   `invalid_session_transition`, `session_completion_blocked`,
   `slot_not_available`, `already_booked`, `slot_not_next`,
-  `slot_not_checked_in`, `viva_in_progress`, `lane_on_break`,
-  `incomplete_evaluation`, `evaluation_already_finalized`,
+  `slot_not_checked_in`, `slot_in_progress`, `slot_not_markable_no_show`,
+  `slot_not_booked`, `lane_on_break`, `incomplete_evaluation`,
+  `evaluation_already_finalized`,
   `submission_import_not_allowed`, `analytics_not_available`,
   `export_not_available`.
 
@@ -313,9 +325,10 @@ All error responses use one stable shape:
 | Method | Path | Auth | Description |
 |---|---|---|---|
 | `GET` | `/health` | Public | Liveness check: `{"status": "ok"}` |
-| `POST` | `/auth/register` | Public | Register a `student`: `full_name`, `registration_number`, `email`, `password` (optional `role: "student"`; any other role → `403`). Returns `201` with user |
+| `POST` | `/auth/register` | Public | Register a `student` with exactly `full_name`, `registration_number`, `email`, `password` (these are the only fields advertised in OpenAPI). A raw attempt to supply a non-student `role` is still rejected with `403 role_not_allowed`; no staff account can be self-registered. Returns `201` with user |
 | `POST` | `/auth/login` | Public | `email` + `password` → `{access_token, token_type, expires_in, user}` |
 | `GET` | `/auth/me` | Bearer | Return authenticated user profile |
+| `GET` | `/students` | Instructor only | Paginated student directory (`search`, `limit` default 50 max 200, `offset`) returning `UserRead` student accounts only, ordered by id; `search` case-insensitively matches full name, registration number, or email. Instructors use it to find `student_id`s for manual assignment; students and TAs get `403` so students cannot enumerate peers |
 
 Email is normalized lowercase, registration number uppercase; duplicates return
 `409`. Passwords are bcrypt hashes (min 8 chars, max 72 bytes).
@@ -325,7 +338,7 @@ Email is normalized lowercase, registration number uppercase; duplicates return
 | Method | Path | Role | Description |
 |---|---|---|---|
 | `POST` | `/sessions` | Instructor | Create a `draft` Evaluation Session: `title`, `course_code`, `start_time`, `end_time`, `slot_duration_mins`, optional `grace_minutes` (5), `requeue_window` (3), `submission_deadline`, `penalty_tiers` (`[{min_late_minutes, penalty_percent}]`), `timezone` (`Asia/Karachi`) |
-| `GET` | `/sessions` | Bearer | Role-scoped list: owned sessions for instructor, Laned sessions for TA, `open` public bookable view for student |
+| `GET` | `/sessions` | Bearer | Role-scoped paginated list (`limit` default 50 max 200, `offset`, list response shape): owned sessions for instructor, Laned sessions for TA, `open` public bookable view for student |
 | `GET` | `/sessions/{id}` | Bearer | Role-scoped detail; owner/TA include Slots and config, student gets public bookable info while `open` |
 | `PATCH` | `/sessions/{id}` | Instructor owner | Edit draft configuration (including penalty tiers/deadline) |
 | `DELETE` | `/sessions/{id}` | Instructor owner | Delete a draft session (`204`) |
@@ -349,49 +362,55 @@ Important publish errors: `422 no_lanes`, `422 rubric_weights_not_100`,
 `422 invalid_penalty_tiers`, `422 submission_deadline_required`,
 `422 window_too_short`; draft-only edits return `409 session_not_draft`.
 
-### Booking and Auto-assign
+### Slots, booking and Auto-assign
 
 | Method | Path | Role | Description |
 |---|---|---|---|
 | `POST` | `/sessions/{id}/slots/{slot_id}/book` | Student | Self-book free Slot while session is `open`; one Slot per student per session |
-| `DELETE` | `/sessions/{id}/slots/{slot_id}/booking` | Student | Cancel own booking and return Slot to `open` (`404 booking_not_found` if not own) |
+| `DELETE` | `/sessions/{id}/slots/{slot_id}/booking` | Student | Cancel own Slot booking and return Slot to `open` (`404 slot_not_booked` if not own; the route path is kept for contract stability) |
 | `PUT` | `/sessions/{id}/slots/{slot_id}/assignment` | Instructor owner | Manual assign/reassign student to free Slot: `{"student_id": ...}` |
 | `POST` | `/sessions/{id}/auto-assign` | Instructor owner or assigned TA | Randomly assign student list `{"entries": ["FA23-BCS-101", "student@…"]}` to free Slots; reports per-row `assigned` / `already_booked` / `unmatched` / `ineligible` / `invalid` / `overflow` + `summary` |
 
-Booking races are resolved with row locking and the partial unique
+Slot booking races are resolved with row locking and the partial unique
 `(session_id, student_id)` index: exactly one winner, others get
-`409 slot_not_available` / `already_booked`. Booking changes are only allowed while
-`open` (`409 session_not_open`).
+`409 slot_not_available` / `already_booked`. Slot changes are only allowed while
+`open` (`409 session_not_open`). The `already_booked` Auto-assign outcome and
+summary token is kept as the spec-mandated per-row report contract.
 
 ### Live queue, Check-in, live Breaks, no-show overrides
 
 | Method | Path | Role | Description |
 |---|---|---|---|
 | `POST` | `/sessions/{id}/slots/{slot_id}/check-in` | Student | Check in own Slot once session is `active` (`waiting → checked_in`) |
-| `GET` | `/sessions/{id}/me/live` | Student | Private live view: own `position`, `estimated_start`, `slot` state, `viva_in_progress`, `current_projected_end`, `on_break`/`break_ends_at`/`break_status`/`pending_break_ends_at`. Never exposes peers, scores, or notes |
+| `GET` | `/sessions/{id}/me/live` | Student | Private live view: own `position`, `estimated_start`, `slot` state, `slot_in_progress`, `current_projected_end`, `on_break`/`break_ends_at`/`break_status`/`pending_break_ends_at`. Never exposes peers, scores, or notes |
 | `GET` | `/sessions/{id}/lanes/{lane_id}/queue` | Assigned TA or Instructor owner | Staff Lane queue view with full Slot/student details, `in_progress_slot_id`, `current_projected_end`, `next_unresolved_slot_id`, Break state; triggers lazy no-show sweep + ETA recalculation |
-| `POST` | `/sessions/{id}/slots/{slot_id}/start` | Assigned TA or Instructor owner | Start viva (`checked_in → in_progress`): next unresolved Slot only, no in-progress viva in Lane, not on Break |
-| `POST` | `/sessions/{id}/slots/{slot_id}/complete` | Assigned TA or Instructor owner | Complete viva (`in_progress → completed`), finalize Evaluation atomically, record actual timestamps, recalc ETAs. Optional body `{"criterion_scores": [{"criterion_id", "awarded_score"}], "feedback_notes": "..."}` merges over saved draft and must cover every criterion |
-| `POST` | `/sessions/{id}/lanes/{lane_id}/live-breaks` | Assigned TA or Instructor owner | Post live Break: `{"duration_mins": 10, "note"?: "..."}`; starts after current viva (or immediately if idle), blocks starts, pushes ETAs |
+| `POST` | `/sessions/{id}/slots/{slot_id}/start` | Assigned TA or Instructor owner | Start Slot (`checked_in → in_progress`): next unresolved Slot only, no Slot already in progress in Lane, not on Break |
+| `POST` | `/sessions/{id}/slots/{slot_id}/complete` | Assigned TA or Instructor owner | Complete Slot (`in_progress → completed`), finalize Evaluation atomically, record actual timestamps, recalc ETAs. Optional body `{"criterion_scores": [{"criterion_id", "awarded_score"}], "feedback_notes": "..."}` merges over saved draft and must cover every criterion |
+| `POST` | `/sessions/{id}/lanes/{lane_id}/live-breaks` | Assigned TA or Instructor owner | Post live Break: `{"duration_mins": 10, "note"?: "..."}`; starts after current Slot (or immediately if idle), blocks starts, pushes ETAs |
 | `POST` | `/sessions/{id}/lanes/{lane_id}/live-breaks/{break_id}/end` | Assigned TA or Instructor owner | End live Break early and pull ETAs back |
 | `POST` | `/sessions/{id}/lanes/{lane_id}/live-breaks/{break_id}/cancel` | Assigned TA or Instructor owner | Cancel a pending live Break |
 | `GET` | `/sessions/{id}/lanes/{lane_id}/queue-events` | Assigned TA or Instructor owner | Append-only queue event log (paginated `limit`/`offset`) |
-| `POST` | `/sessions/{id}/slots/{slot_id}/no-show` | Assigned TA or Instructor owner | Manual override: mark no-show with `{"reason": "..."}` |
-| `POST` | `/sessions/{id}/slots/{slot_id}/requeue` | Assigned TA or Instructor owner | Manual override: re-queue with `{"reason": "..."}` |
-| `POST` | `/sessions/{id}/slots/{slot_id}/reinstate` | Assigned TA or Instructor owner | Manual override: reinstate terminal no-show to `waiting` with `{"reason": "..."}` |
+| `POST` | `/sessions/{id}/slots/{slot_id}/no-show` | Assigned TA or Instructor owner | Manual override: mark No-show with `{"reason": "..."}` from `waiting` or `checked_in` (`409 slot_not_markable_no_show` otherwise) |
+| `POST` | `/sessions/{id}/slots/{slot_id}/requeue` | Assigned TA or Instructor owner | Manual override: re-queue with `{"reason": "..."}`; records a `requeue` Queue Event with actor, reason, and delta |
+| `POST` | `/sessions/{id}/slots/{slot_id}/reinstate` | Assigned TA or Instructor owner | Manual override: reinstate terminal No-show to `waiting` with `{"reason": "..."}`; clears `check_in_time` so the student can Check in again cleanly |
 
 No-show sweep is lazy: while the session is `active`, queue reads/mutations sweep
 waiting Slots past `booked_floor_start + grace_minutes` without Check-in. The first
 miss is re-queued 3 positions back once if it fits; the second is terminal `no_show`.
 All transitions are recorded as Queue Events (system actor has `actor_id: null`).
 Live Break starts/ends/cancels are also Queue Events and are visible in Lane and
-student live responses.
+student live responses. Natural Break expiry is recorded once as a system
+`live_break_end` event (`actor_id: null`) timestamped at the Break's planned end.
+All live queue reads require an `active` session: draft, open, and completed
+sessions return `409 session_not_active`, and completed sessions are never mutated
+by queue reads. Manual re-queue records `requeue` with the staff actor; manual
+No-show records `no_show_manual`; reinstate records `reinstate`.
 
 ### Evaluations, scoring, corrections, audit
 
 | Method | Path | Role | Description |
 |---|---|---|---|
-| `PUT` | `/sessions/{id}/slots/{slot_id}/evaluation` | Assigned TA or Instructor owner | Save/update draft criterion scores and `feedback_notes` while viva is `in_progress`; body `{"criterion_scores"?: [...], "feedback_notes"?: "..."}` |
+| `PUT` | `/sessions/{id}/slots/{slot_id}/evaluation` | Assigned TA or Instructor owner | Save/update draft criterion scores and `feedback_notes` while the Slot is `in_progress`; body `{"criterion_scores"?: [...], "feedback_notes"?: "..."}` |
 | `GET` | `/sessions/{id}/slots/{slot_id}/evaluation` | Assigned TA or Instructor owner | Staff Evaluation detail (draft or finalized): scores, totals, penalty, feedback, `penalty_overridden` |
 | `GET` | `/sessions/{id}/me/evaluation` | Student | Own finalized Evaluation breakdown only; draft scores and staff `feedback_notes` are never exposed |
 | `POST` | `/sessions/{id}/slots/{slot_id}/evaluation/corrections` | Instructor owner | Correct finalized Evaluation; body requires non-empty `reason` plus any of partial `criterion_scores`, `feedback_notes` (null clears), `penalty_percent` (0–100). TAs get `403` |
@@ -406,7 +425,7 @@ Each post-finalization changed field appends an immutable audit row.
 
 | Method | Path | Role | Description |
 |---|---|---|---|
-| `POST` | `/sessions/{id}/submission-imports` | Instructor owner or assigned TA | Upload CSV while session is `open` or `active`. Accepts multipart `file`, plain-text CSV body, or JSON `{"csv": "...", "filename"?: "..."}`. Exact header `reg_no,submitted_at` required; naive timestamps interpreted in session timezone. Returns persisted import with per-row outcomes + `summary` (`total`, `applied`, `unknown_reg_no`, `not_booked`, `invalid`, `flagged_finalized`) |
+| `POST` | `/sessions/{id}/submission-imports` | Instructor owner or assigned TA | Upload CSV while session is `open` or `active`. Accepts multipart `file` or a plain-text CSV body (JSON envelopes are rejected with `422 invalid_submission_import_payload`). Exact header `reg_no,submitted_at` required; naive timestamps interpreted in session timezone. Returns persisted import with per-row outcomes + `summary` (`total`, `applied`, `unknown_reg_no`, `not_booked`, `invalid`, `flagged_finalized`) |
 | `GET` | `/sessions/{id}/submission-imports` | Instructor owner or assigned TA | List import history/reports (paginated `limit`/`offset`) |
 | `GET` | `/sessions/{id}/submission-imports/{import_id}` | Instructor owner or assigned TA | Read one import report |
 
@@ -419,7 +438,7 @@ Missing timestamps incur no Late Penalty. Draft/completed sessions return
 
 | Method | Path | Role | Description |
 |---|---|---|---|
-| `GET` | `/sessions/{id}/analytics` | Instructor owner | Live/completed analytics while `active` or `completed`: Slot progress counts, planned vs actual durations, score distribution, per-TA averages, penalty summary, live Lane status |
+| `GET` | `/sessions/{id}/analytics` | Instructor owner | Live/completed analytics while `active` or `completed`: Slot progress counts, planned vs actual durations, score distribution, per-TA averages, penalty summary, live Lane status with `current_slot` |
 | `GET` | `/sessions/{id}/analytics/ta-consistency` | Instructor owner | Informational only (`informational_only: true`): per-TA average awarded percentage per criterion and overall average final score vs session mean; flags deviations strictly beyond 15 percentage points |
 | `GET` | `/sessions/{id}/grades/export` | Instructor owner | Download CSV (`text/csv`, attachment `session-{id}-grades.csv`): one row per booked Slot with student/lane/TA/timing/status/score/penalty/finalized/submission columns |
 
@@ -435,14 +454,14 @@ unowned sessions.
    (Lanes) with scheduled Breaks → publish (`open`) → share the Session ID or let
    students browse `GET /sessions`. Start (`POST /sessions/{id}/start`) when the lab
    begins and complete once all booked Slots are terminal.
-3. **Student booking:** browse open sessions (`GET /sessions`, `GET /sessions/{id}`),
+3. **Student Slot booking:** browse open sessions (`GET /sessions`, `GET /sessions/{id}`),
    book a free Slot (`POST .../slots/{slot_id}/book`), cancel/rebook before the
    session becomes `active`.
 4. **Live queue:** students Check in, then poll `GET /me/live`; TAs poll
    `GET /lanes/{lane_id}/queue`, start the next checked-in Slot, post/end live
-   Breaks, complete vivas with rubric scores, and use override endpoints with a
+   Breaks, complete Slots with rubric scores, and use override endpoints with a
    reason when real-world exceptions happen.
-5. **Marks and audit:** TAs save drafts during the viva; completion finalizes.
+5. **Marks and audit:** TAs save drafts during the Slot; completion finalizes.
    Instructors upload Submission Import CSVs before or during the session, correct
    finalized scores/penalties with a reason, and review `audit-logs` and
    `queue-events`.

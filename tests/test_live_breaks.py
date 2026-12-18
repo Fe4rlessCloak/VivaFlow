@@ -344,7 +344,7 @@ def test_post_live_break_on_idle_lane_starts_now_blocks_start_and_pushes_etas(
     ]
 
 
-def test_live_break_posted_during_viva_is_pending_then_starts_at_actual_end(
+def test_live_break_posted_during_slot_is_pending_then_starts_at_actual_end(
     client, clock
 ) -> None:
     env = _bootstrap_lane(client, clock)
@@ -402,7 +402,7 @@ def test_live_break_posted_during_viva_is_pending_then_starts_at_actual_end(
 
     pending_live = _live(client, env["session_id"], student_b_headers)
     assert pending_live["position"] == 2
-    assert pending_live["viva_in_progress"] is True
+    assert pending_live["slot_in_progress"] is True
     assert pending_live["on_break"] is False
     assert pending_live["break_status"] == "pending"
     assert pending_live["pending_break_ends_at"] == _iso(_at(27))
@@ -433,7 +433,7 @@ def test_live_break_posted_during_viva_is_pending_then_starts_at_actual_end(
     assert active_live["break_ends_at"] == _iso(_at(30))
     assert active_live["break_status"] == "active"
     assert active_live["estimated_start"] == _iso(_at(30))
-    assert active_live["viva_in_progress"] is False
+    assert active_live["slot_in_progress"] is False
 
     events = _events(client, env)
     assert [
@@ -497,7 +497,60 @@ def test_live_break_keeps_waiting_booked_floor_when_it_ends_before_booking(
     events = _events(client, env)
     assert [
         event["event_type"] for event in events
-    ] == ["live_break_start"]
+    ] == ["live_break_start", "live_break_end"]
+    assert events[1]["actor_id"] is None
+    assert events[1]["created_at"] == _iso(_at(7))
+
+
+def test_natural_live_break_expiry_records_one_system_event_across_repeated_reads(
+    client, clock
+) -> None:
+    env = _bootstrap_lane(client, clock)
+    _activate(client, env["session_id"], env["instructor_headers"], clock)
+    clock.current = _at(2)
+    posted = _post_live_break(
+        client,
+        env["session_id"],
+        env["lane_id"],
+        env["ta_headers"],
+        {"duration_mins": 5, "note": "Short break"},
+    )
+    assert posted.status_code == 201, posted.text
+    assert posted.json()["ends_at"] == _iso(_at(7))
+
+    # The lazy read discovers the expiry well after the Break ended; the
+    # event timestamp still reflects the Break end, not the read time.
+    clock.current = _at(20)
+    first_read = _lane_queue(client, env)
+    assert first_read["on_break"] is False
+    assert first_read["break_status"] is None
+    second_read = _lane_queue(client, env)
+    assert second_read["on_break"] is False
+    clock.current = _at(25)
+    _lane_queue(client, env)
+
+    events = _events(client, env)
+    assert [
+        (
+            event["event_type"],
+            event["actor_id"],
+            event["created_at"],
+            event["delta_minutes"],
+            event["reason"],
+            event["slot_id"],
+        )
+        for event in events
+    ] == [
+        (
+            "live_break_start",
+            env["ta_id"],
+            _iso(_at(2)),
+            5,
+            "Short break",
+            None,
+        ),
+        ("live_break_end", None, _iso(_at(7)), 5, "Short break", None),
+    ]
 
 
 def test_early_end_of_active_live_break_pulls_etas_back_and_records_event(
@@ -571,7 +624,7 @@ def test_early_end_of_active_live_break_pulls_etas_back_and_records_event(
     assert all(event["slot_id"] is None for event in events)
 
 
-def test_cancel_pending_live_break_before_viva_end_recalculates_etas(
+def test_cancel_pending_live_break_before_slot_end_recalculates_etas(
     client, clock
 ) -> None:
     env = _bootstrap_lane(client, clock)

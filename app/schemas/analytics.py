@@ -56,7 +56,7 @@ class PenaltySummary(BaseModel):
     override_count: int
 
 
-class LiveViva(BaseModel):
+class CurrentSlot(BaseModel):
     slot_id: int
     slot_number: int
     student_id: int | None
@@ -71,7 +71,7 @@ class LaneLiveStatus(BaseModel):
     ta_id: int
     ta_full_name: str
     slot_progress: SlotProgress
-    current_viva: LiveViva | None
+    current_slot: CurrentSlot | None
     on_break: bool
     break_ends_at: datetime | None
     break_status: LiveBreakStatus | None

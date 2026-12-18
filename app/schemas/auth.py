@@ -1,4 +1,5 @@
 from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from app.core.security import validate_password
 from app.schemas.user import UserRead
@@ -9,7 +10,10 @@ class RegisterRequest(BaseModel):
     registration_number: str = Field(min_length=1, max_length=64)
     email: EmailStr
     password: str = Field(min_length=8, max_length=72)
-    role: str | None = None
+    # Not advertised in OpenAPI: registration accepts only the four fields
+    # above. Keeping the field parseable lets the route reject raw attempts to
+    # self-assign a privileged role with the stable 403 role_not_allowed error.
+    role: SkipJsonSchema[str | None] = None
 
     @field_validator("full_name", "registration_number", "email", mode="before")
     @classmethod

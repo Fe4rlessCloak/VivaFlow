@@ -1,16 +1,13 @@
-"""Read-only instructor analytics, TA Consistency View and CSV grade export."""
+"""Read-only instructor analytics and TA Consistency View."""
 
 from __future__ import annotations
 
-import csv
-import io
-from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP, localcontext
 from fractions import Fraction
 
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session, aliased, selectinload
+from sqlalchemy.orm import Session, selectinload
 
 from app.core.errors import AppError
 from app.models.evaluation import Evaluation
@@ -22,13 +19,13 @@ from app.models.session import (
     Slot,
     SlotStatus,
 )
-from app.models.user import Role, User
+from app.models.user import User
 from app.schemas.analytics import (
     CriterionConsistency,
     ConsistencyCell,
     DurationSummary,
     LaneLiveStatus,
-    LiveViva,
+    CurrentSlot,
     OverallConsistencyCell,
     PenaltySummary,
     PerTAAnalytics,
@@ -37,7 +34,8 @@ from app.schemas.analytics import (
     SlotProgress,
     TAConsistencyViewRead,
 )
-from app.services.live_queue import lane_break_view_state
+from app.services.access import get_owned_session, require_instructor
+from app.services.live_breaks import lane_break_view_state
 
 CONSISTENCY_THRESHOLD_PERCENTAGE_POINTS = Decimal("15")
 ANALYTICS_NOTE = (
@@ -46,25 +44,6 @@ ANALYTICS_NOTE = (
     "score with the session mean. It does not label misconduct or trigger any "
     "automatic action."
 )
-GRADE_EXPORT_HEADER = [
-    "registration_number",
-    "full_name",
-    "email",
-    "lane",
-    "ta",
-    "slot_number",
-    "scheduled_start",
-    "check_in_time",
-    "actual_start",
-    "actual_end",
-    "slot_status",
-    "raw_weighted_score",
-    "penalty_percent",
-    "penalty_applied",
-    "final_score",
-    "finalized_at",
-    "submission_time",
-]
 ANALYTICS_STATUSES = (
     SessionStatus.ACTIVE.value,
     SessionStatus.COMPLETED.value,
@@ -79,26 +58,12 @@ SLOT_STATUS_FIELDS = (
 )
 
 
-def session_not_found() -> AppError:
-    return AppError(404, "session_not_found", "Evaluation session not found.")
-
-
 def analytics_not_available(session: EvaluationSession) -> AppError:
     return AppError(
         409,
         "analytics_not_available",
         "Analytics are only available while the Evaluation Session is active "
         "or completed.",
-        details={"session_status": session.status},
-    )
-
-
-def export_not_available(session: EvaluationSession) -> AppError:
-    return AppError(
-        409,
-        "export_not_available",
-        "CSV grade export is only available while the Evaluation Session is "
-        "active or completed.",
         details={"session_status": session.status},
     )
 
@@ -150,22 +115,8 @@ def _duration_fraction(slot: Slot) -> Fraction | None:
 def _progress_counts(slots: list[Slot]) -> SlotProgress:
     counts = {status: 0 for status in SLOT_STATUS_FIELDS}
     for slot in slots:
-        counts[SlotStatus(slot.status).value] += 1
+        counts[slot.status_enum.value] += 1
     return SlotProgress(total=len(slots), **counts)
-
-
-def _get_owned_session(
-    db: Session, session_id: int, instructor: User
-) -> EvaluationSession:
-    session = db.scalar(
-        select(EvaluationSession).where(
-            EvaluationSession.id == session_id,
-            EvaluationSession.instructor_id == instructor.id,
-        )
-    )
-    if session is None:
-        raise session_not_found()
-    return session
 
 
 def _load_lanes(db: Session, session_id: int) -> list[Lane]:
@@ -432,11 +383,11 @@ def _build_analytics(
         override_count=_count_penalty_overrides(db, session.id),
     )
 
-    # Live Lane status (per Lane identity, counts, current viva, Break state).
+    # Live Lane status (per Lane identity, counts, in-progress Slot, Break state).
     lanes_status: list[LaneLiveStatus] = []
     for lane in lanes:
         lane_slots = slots_by_lane.get(lane.id, [])
-        current_viva_slot = next(
+        in_progress_slot = next(
             (
                 slot
                 for slot in lane_slots
@@ -444,13 +395,13 @@ def _build_analytics(
             ),
             None,
         )
-        current_viva = None
-        if current_viva_slot is not None:
-            student = current_viva_slot.student
-            current_viva = LiveViva(
-                slot_id=current_viva_slot.id,
-                slot_number=current_viva_slot.slot_number,
-                student_id=current_viva_slot.student_id,
+        current_slot = None
+        if in_progress_slot is not None:
+            student = in_progress_slot.student
+            current_slot = CurrentSlot(
+                slot_id=in_progress_slot.id,
+                slot_number=in_progress_slot.slot_number,
+                student_id=in_progress_slot.student_id,
                 student_full_name=(
                     student.full_name if student is not None else None
                 ),
@@ -459,7 +410,7 @@ def _build_analytics(
                     if student is not None
                     else None
                 ),
-                actual_start=current_viva_slot.actual_start,
+                actual_start=in_progress_slot.actual_start,
             )
         if session.status == SessionStatus.COMPLETED.value:
             on_break = False
@@ -485,7 +436,7 @@ def _build_analytics(
                 ta_id=lane.ta_id,
                 ta_full_name=lane.ta.full_name,
                 slot_progress=_progress_counts(lane_slots),
-                current_viva=current_viva,
+                current_slot=current_slot,
                 on_break=on_break,
                 break_ends_at=break_ends_at,
                 break_status=break_status,
@@ -495,7 +446,7 @@ def _build_analytics(
 
     return SessionAnalyticsRead(
         session_id=session.id,
-        status=SessionStatus(session.status),
+        status=session.status_enum,
         generated_at=now,
         slot_progress=_progress_counts(slots),
         duration=duration_summary,
@@ -513,9 +464,8 @@ def get_session_analytics(
     user: User,
     now: datetime,
 ) -> SessionAnalyticsRead:
-    if Role(user.role) != Role.INSTRUCTOR:
-        raise AppError(403, "forbidden", "Instructor access is required.")
-    session = _get_owned_session(db, session_id, user)
+    require_instructor(user)
+    session = get_owned_session(db, session_id, user)
     if session.status not in ANALYTICS_STATUSES:
         raise analytics_not_available(session)
     return _build_analytics(db, session, now=now)
@@ -540,9 +490,8 @@ def get_ta_consistency_view(
     session_id: int,
     user: User,
 ) -> TAConsistencyViewRead:
-    if Role(user.role) != Role.INSTRUCTOR:
-        raise AppError(403, "forbidden", "Instructor access is required.")
-    session = _get_owned_session(db, session_id, user)
+    require_instructor(user)
+    session = get_owned_session(db, session_id, user)
     if session.status not in ANALYTICS_STATUSES:
         raise analytics_not_available(session)
 
@@ -658,7 +607,7 @@ def get_ta_consistency_view(
 
     return TAConsistencyViewRead(
         session_id=session.id,
-        status=SessionStatus(session.status),
+        status=session.status_enum,
         informational_only=True,
         note=ANALYTICS_NOTE,
         threshold_percentage_points=float(
@@ -671,98 +620,4 @@ def get_ta_consistency_view(
         ),
         overall_by_ta=overall_by_ta,
         criteria=criteria_consistency,
-    )
-
-
-@dataclass(frozen=True)
-class GradeExport:
-    filename: str
-    content: str
-
-
-def _iso_utc(value: datetime | None) -> str:
-    if value is None:
-        return ""
-    return (
-        value.astimezone(timezone.utc)
-        .isoformat()
-        .replace("+00:00", "Z")
-    )
-
-
-def _format_score(value: Decimal | None) -> str:
-    if value is None:
-        return ""
-    quantized = value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    return format(quantized, "f")
-
-
-def build_grade_export(
-    db: Session,
-    *,
-    session_id: int,
-    user: User,
-) -> GradeExport:
-    if Role(user.role) != Role.INSTRUCTOR:
-        raise AppError(403, "forbidden", "Instructor access is required.")
-    session = _get_owned_session(db, session_id, user)
-    if session.status not in ANALYTICS_STATUSES:
-        raise export_not_available(session)
-
-    student_user = aliased(User)
-    ta_user = aliased(User)
-    statement = (
-        select(Slot, Lane, student_user, ta_user, Evaluation)
-        .join(Lane, Slot.lane_id == Lane.id)
-        .join(student_user, Slot.student_id == student_user.id)
-        .join(ta_user, Lane.ta_id == ta_user.id)
-        .outerjoin(Evaluation, Evaluation.slot_id == Slot.id)
-        .where(
-            Slot.session_id == session.id,
-            Slot.student_id.is_not(None),
-        )
-        .order_by(
-            Lane.lane_order,
-            Lane.id,
-            Slot.slot_number,
-            Slot.id,
-        )
-    )
-    rows = db.execute(statement).all()
-
-    buffer = io.StringIO()
-    writer = csv.writer(buffer, lineterminator="\n")
-    writer.writerow(GRADE_EXPORT_HEADER)
-    for slot, lane, student, ta, evaluation in rows:
-        finalized = (
-            evaluation is not None and evaluation.finalized_at is not None
-        )
-        writer.writerow(
-            [
-                student.registration_number,
-                student.full_name,
-                student.email,
-                str(lane.lane_order),
-                ta.full_name,
-                str(slot.slot_number),
-                _iso_utc(slot.scheduled_start),
-                _iso_utc(slot.check_in_time),
-                _iso_utc(slot.actual_start),
-                _iso_utc(slot.actual_end),
-                slot.status,
-                _format_score(evaluation.raw_weighted_score) if finalized else "",
-                _format_score(evaluation.penalty_percent) if finalized else "",
-                (
-                    ("true" if evaluation.penalty_applied else "false")
-                    if finalized
-                    else ""
-                ),
-                _format_score(evaluation.final_score) if finalized else "",
-                _iso_utc(evaluation.finalized_at) if finalized else "",
-                _iso_utc(slot.submission_time),
-            ]
-        )
-    return GradeExport(
-        filename=f"session-{session.id}-grades.csv",
-        content=buffer.getvalue(),
     )

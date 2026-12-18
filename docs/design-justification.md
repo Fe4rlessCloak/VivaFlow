@@ -21,11 +21,11 @@ sweep. Not-checked-in waiting Slots keep their booked start as a floor;
 checked-in Slots may be pulled forward when the Lane is free; scheduled
 Breaks are real gaps in the booked grid that absorb overruns; live Breaks
 block new starts until they end; completed Slots use actual end times and an
-in-progress viva projects from `actual_start + slot_duration_mins`.
+in-progress Slot projects from `actual_start + slot_duration_mins`.
 
 **Why:** students need predictable ETAs, but a fixed-slot-only policy wastes
 free time when a present student is waiting, while a strict FIFO policy
-promises everyone earlier than their booking when a viva ends early. We
+promises everyone earlier than their Slot's booked start when a Slot ends early. We
 explored the three candidate rules with a clickable prototype before writing
 the backend; Hybrid balanced booked-time safety with useful live
 flexibility. Maintaining three runtime-switchable engines would add
@@ -50,7 +50,7 @@ mutations are scoped to that Lane. A single-TA session is simply one Lane.
 for per-TA analytics and the TA Consistency View. Retrofitting a Lane
 dimension after Slots, queues, and ripple calculations existed would mean
 reworking the schema and the core algorithm. Lanes make TA ownership and row
-locking boundaries explicit: one in-progress viva per Lane, one live Break
+locking boundaries explicit: one in-progress Slot per Lane, one live Break
 per Lane, and per-Lane averages for analytics. Scheduled Breaks belong to a
 Lane, so different TAs can pause at different times inside the shared
 session window.
@@ -83,7 +83,8 @@ and resets `booked_floor_start` to the new position's grid time so both the
 Hybrid floor and the next grace deadline use the new position.
 
 **Evidence:** [`ADR-0003`](adr/0003-no-show-sweep-runs-lazily-on-queue-access.md),
-`app/services/live_queue.py`, and `tests/test_noshow_sweep.py`.
+`app/services/no_show_sweep.py` / `app/services/queue_overrides.py`, and
+`tests/test_noshow_sweep.py`.
 
 **Trade-off:** a GET request can perform a state-changing sweep inside the
 same transaction. That is deliberate and audited as a system Queue Event
@@ -91,8 +92,9 @@ same transaction. That is deliberate and audited as a system Queue Event
 
 ## 4. CSV Submission Import and Late Penalty
 
-**Decision:** staff upload a simple UTF-8 CSV with the exact header
-`reg_no,submitted_at` for a Session while it is `open` or `active`. The
+**Decision:** staff upload a simple UTF-8 CSV multipart `file` or plain-text
+body with the exact header `reg_no,submitted_at` for a Session while it is
+`open` or `active`. The
 backend normalizes registration numbers, interprets naive timestamps in the
 session's timezone (`Asia/Karachi` by default) and stores UTC
 `Slot.submission_time`, then returns and persists a per-row report:
@@ -125,7 +127,7 @@ with the greatest `min_late_minutes <= lateness_minutes` (floored whole
 minutes after the Submission Deadline) and applies
 `final_score = max(0, round(raw_weighted_score * (1 - penalty_percent / 100),
 2))`. A tier's percentage must be between 0 and 100; on-time or missing
-submission timestamps produce 0%. Completing a viva requires every Rubric
+submission timestamps produce 0%. Completing a Slot requires every Rubric
 Criterion scored in `[0, max_score]` and finalizes the Evaluation atomically
 with Slot completion and ETA recalculation.
 
@@ -156,7 +158,7 @@ the same transaction. Neither table has an update/delete API or
 post-finalization mark corrections. Append-only records let the UI show what
 happened and why without allowing history to be rewritten; storing old and
 new values supports transparent review. Making corrections
-instructor-only preserves fast TA scoring during the viva while keeping
+instructor-only preserves fast TA scoring during the Slot while keeping
 after-the-fact changes privileged and traceable.
 
 **Evidence:** `app/models/queue.py`, `app/models/evaluation.py`,
@@ -166,8 +168,11 @@ after-the-fact changes privileged and traceable.
 
 **Decision:** JWT bearer access tokens (HS256, default 8-hour expiry),
 bcrypt password hashes, and three roles: `student`, `ta`, `instructor`.
-Public registration always creates a `student` and rejects a privileged
-`role`; staff accounts come from the idempotent CLI/account service.
+Public registration always creates a `student` and advertises only the four
+input fields; a raw attempt to supply a privileged `role` is still rejected
+with `403 role_not_allowed`. Staff accounts come from the idempotent
+CLI/account service. Instructors get a paginated student directory for manual
+assignment; students and TAs cannot enumerate students.
 Students act only on their own Slots/Evaluations; TAs only on sessions whose
 Lane is assigned to them; instructors only on sessions they own (and may
 override any Lane in their own session). Missing/invalid auth is `401`;
@@ -182,8 +187,8 @@ the access rules consistent across routes, and never returning staff-only
 fields to students enforces privacy at the contract boundary.
 
 **Evidence:** `app/core/security.py`, `app/api/deps.py`,
-`tests/test_auth.py`, `tests/test_rbac.py`, and issue #1's auth user
-stories.
+`tests/test_auth.py`, `tests/test_rbac.py`, `tests/test_students.py`, and
+issue #1's auth user stories.
 
 ## 8. Testing seam: HTTP API against real PostgreSQL with an injected clock
 
@@ -200,7 +205,7 @@ and CLI boundary.
 shapes, ETAs, scores, audit entries, and CSV output exactly as the frontend
 consumes them, and stays resilient to internal refactoring. A real
 PostgreSQL instance is necessary to honestly test `SELECT … FOR UPDATE`
-booking races and partial unique constraints; a SQLite substitute would not
+Slot booking races and partial unique constraints; a SQLite substitute would not
 prove them. The injected clock makes grace windows, Breaks, and Submission
 Deadlines deterministic.
 
@@ -213,16 +218,16 @@ Deadlines deterministic.
   completed`):** once students have booked, changing Slot length, Breaks,
   TAs/Lanes, rubric, penalty tiers, or deadline would invalidate
   expectations and corrupt in-progress marks. Draft is fully editable;
-  `completed` is blocked until every booked Slot is terminal and no viva is
+  `completed` is blocked until every booked Slot is terminal and no Slot is
   in progress.
-- **Transaction-safe booking:** booking/assignment locks the Slot row
+- **Transaction-safe Slot booking:** booking/assignment locks the Slot row
   (`SELECT … FOR UPDATE`) and the partial unique `(session_id, student_id)`
   index guarantees one Slot per student per session; concurrent last-Slot
   attempts yield exactly one winner and `409 slot_not_available` for others.
 - **Auto-assign from a supplied list:** there is no course-enrollment table
   in scope, so staff provide registration numbers/emails; eligible students
   are shuffled through an injected RNG and fill free Slots without moving
-  existing bookings, with a per-row outcome report.
+  existing Slot bookings, with a per-row outcome report.
 - **Polling REST, not WebSockets:** live queue views are polled every 5–10
   seconds. Stateless HTTP is simple, survives unstable campus Wi-Fi, and is
   directly testable; the cost is bounded refresh latency.
@@ -232,6 +237,6 @@ Deadlines deterministic.
   action).
 - **Deliverable artefacts:** SQLAlchemy models + Alembic migrations
   (`0001`–`0010`), idempotent `seed-demo` CLI (demo instructor, 3 TAs, 25
-  students, session with rubric/breaks/slots/bookings, sample Submission
+  students, session with rubric/breaks/Slots/bookings, sample Submission
   Import), the [ER diagram](er-diagram.md), this design justification note,
   and the pytest suite.

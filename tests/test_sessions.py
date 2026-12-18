@@ -174,6 +174,40 @@ def test_owning_instructor_can_list_read_update_and_delete_draft_session(
     assert_error_envelope(gone, 404, "session_not_found")
 
 
+def test_session_list_supports_limit_and_offset_pagination(
+    client, clock, instructor_headers
+) -> None:
+    created_ids = [
+        _create_session(
+            client, instructor_headers, title=f"Session {index}"
+        )["id"]
+        for index in range(3)
+    ]
+
+    page = client.get(
+        "/api/v1/sessions",
+        headers=instructor_headers,
+        params={"limit": 2, "offset": 1},
+    )
+    assert page.status_code == 200, page.text
+    body = page.json()
+    assert isinstance(body, list)
+    assert [item["id"] for item in body] == created_ids[1:3]
+
+    invalid_limit = client.get(
+        "/api/v1/sessions",
+        headers=instructor_headers,
+        params={"limit": 0},
+    )
+    assert_error_envelope(invalid_limit, 422, "validation_error")
+    invalid_offset = client.get(
+        "/api/v1/sessions",
+        headers=instructor_headers,
+        params={"offset": -1},
+    )
+    assert_error_envelope(invalid_offset, 422, "validation_error")
+
+
 def test_other_instructor_cannot_see_or_change_unowned_session(
     client, clock, instructor_headers
 ) -> None:

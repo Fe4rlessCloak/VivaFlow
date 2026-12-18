@@ -114,7 +114,7 @@ class StudentLiveViewRead(BaseModel):
     lane_id: int
     position: int | None
     estimated_start: datetime | None
-    viva_in_progress: bool
+    slot_in_progress: bool
     current_projected_end: datetime | None
     on_break: bool = False
     break_ends_at: datetime | None = None
