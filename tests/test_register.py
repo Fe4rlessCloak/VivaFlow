@@ -129,3 +129,20 @@ def test_registration_rejects_weak_password_and_invalid_email(client) -> None:
     )
     error = assert_error_envelope(response, 422, "validation_error")
     assert any(detail["loc"] == ["body", "email"] for detail in error["details"])
+
+
+def test_registration_openapi_advertises_only_four_input_fields(client) -> None:
+    openapi = client.get("/openapi.json")
+    assert openapi.status_code == 200, openapi.text
+    spec = openapi.json()
+    request_ref = spec["paths"]["/api/v1/auth/register"]["post"][
+        "requestBody"
+    ]["content"]["application/json"]["schema"]["$ref"]
+    schema_name = request_ref.rsplit("/", 1)[-1]
+    properties = spec["components"]["schemas"][schema_name]["properties"]
+    assert set(properties) == {
+        "full_name",
+        "registration_number",
+        "email",
+        "password",
+    }
