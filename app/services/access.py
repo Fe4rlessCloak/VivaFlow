@@ -1,7 +1,7 @@
-"""Shared session/lane/slot lookup and authorization guards.
+"""Shared Evaluation Session/Lane/Slot lookup and authorization guards.
 
 Unowned resources look nonexistent (``404``) so callers cannot probe for
-other instructors' or TAs' sessions.
+other instructors' or TAs' Evaluation Sessions.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from app.models.user import Role, User
 
 
 def session_not_found() -> AppError:
-    return AppError(404, "session_not_found", "Evaluation session not found.")
+    return AppError(404, "session_not_found", "Evaluation Session not found.")
 
 
 def lane_not_found() -> AppError:
@@ -71,23 +71,40 @@ def ensure_session_open(session: EvaluationSession) -> None:
         raise session_not_open()
 
 
-def get_session(db: Session, session_id: int) -> EvaluationSession:
-    session = db.get(EvaluationSession, session_id)
+def get_session(
+    db: Session, session_id: int, *, lock: bool = False
+) -> EvaluationSession:
+    if lock:
+        session = db.scalar(
+            select(EvaluationSession)
+            .where(EvaluationSession.id == session_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    else:
+        session = db.get(EvaluationSession, session_id)
     if session is None:
         raise session_not_found()
     return session
 
 
 def get_owned_session(
-    db: Session, session_id: int, instructor: User
+    db: Session,
+    session_id: int,
+    instructor: User,
+    *,
+    lock: bool = False,
 ) -> EvaluationSession:
-    """Return the Session only when ``instructor`` owns it."""
-    session = db.scalar(
-        select(EvaluationSession).where(
-            EvaluationSession.id == session_id,
-            EvaluationSession.instructor_id == instructor.id,
-        )
+    """Return the Evaluation Session only when ``instructor`` owns it."""
+    statement = select(EvaluationSession).where(
+        EvaluationSession.id == session_id,
+        EvaluationSession.instructor_id == instructor.id,
     )
+    if lock:
+        statement = statement.with_for_update().execution_options(
+            populate_existing=True
+        )
+    session = db.scalar(statement)
     if session is None:
         raise session_not_found()
     return session
@@ -101,10 +118,10 @@ def require_instructor(
 
 
 def get_staff_session(
-    db: Session, session_id: int, actor: User
+    db: Session, session_id: int, actor: User, *, lock: bool = False
 ) -> EvaluationSession:
-    """Return a Session the instructor owns or the TA has a Lane in."""
-    session = get_session(db, session_id)
+    """Return an Evaluation Session the instructor owns or the TA has a Lane in."""
+    session = get_session(db, session_id, lock=lock)
     role = Role(actor.role)
     if role == Role.INSTRUCTOR:
         if session.instructor_id != actor.id:
@@ -149,10 +166,11 @@ def resolve_staff_lane(
     lane_id: int,
     user: User,
 ) -> tuple[EvaluationSession, Lane]:
-    """Return the Session and Lane when the staff user may access that Lane.
+    """Return the Evaluation Session and Lane when the staff user may access that Lane.
 
-    Owning instructors may access any Lane in their Session. TAs may access
-    only the Lane assigned to them. Unowned resources look nonexistent.
+    Owning instructors may access any Lane in their Evaluation Session. TAs
+    may access only the Lane assigned to them. Unowned resources look
+    nonexistent.
     """
     session = get_session(db, session_id)
     role = Role(user.role)

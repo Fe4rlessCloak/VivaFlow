@@ -41,8 +41,10 @@ CONSISTENCY_THRESHOLD_PERCENTAGE_POINTS = Decimal("15")
 ANALYTICS_NOTE = (
     "Informational only: the TA Consistency View compares each assigned TA's "
     "average awarded percentage per Rubric Criterion and overall average final "
-    "score with the session mean. It does not label misconduct or trigger any "
-    "automatic action."
+    "score with the TA-attributed mean. Only Evaluations finalized by an "
+    "assigned TA are attributed to that TA; instructor-finalized Evaluations "
+    "are excluded from per-TA rows and from this mean. It does not "
+    "label misconduct or trigger any automatic action."
 )
 ANALYTICS_STATUSES = (
     SessionStatus.ACTIVE.value,
@@ -198,18 +200,18 @@ def _build_analytics(
     criteria = _load_criteria(db, session.id)
     criteria_by_id = {criterion.id: criterion for criterion in criteria}
     evaluations = _load_finalized_evaluations(db, session.id)
-    slot_by_id = {slot.id: slot for slot in slots}
     slots_by_lane: dict[int, list[Slot]] = {lane.id: [] for lane in lanes}
     for slot in slots:
         slots_by_lane.setdefault(slot.lane_id, []).append(slot)
 
-    finalized_by_lane: dict[int, list[Evaluation]] = {
+    lanes_by_ta_id = {lane.ta_id: lane for lane in lanes}
+    ta_evaluations_by_lane: dict[int, list[Evaluation]] = {
         lane.id: [] for lane in lanes
     }
     for evaluation in evaluations:
-        slot = slot_by_id.get(evaluation.slot_id)
-        if slot is not None and slot.lane_id in finalized_by_lane:
-            finalized_by_lane[slot.lane_id].append(evaluation)
+        lane = lanes_by_ta_id.get(evaluation.evaluator_id)
+        if lane is not None:
+            ta_evaluations_by_lane[lane.id].append(evaluation)
 
     # Duration: completed Slots' actual_end - actual_start.
     lanes_by_id = {lane.id: lane for lane in lanes}
@@ -282,11 +284,11 @@ def _build_analytics(
         ),
     )
 
-    # Per-TA averages, grouped by each Lane's assigned TA (all finalized
-    # Evaluations whose Slot belongs to that Lane).
+    # Per-TA averages, grouped by actual evaluator matching each assigned TA.
+    # Instructor-finalized Evaluations are never attributed to a TA.
     per_ta: list[PerTAAnalytics] = []
     for lane in lanes:
-        lane_evaluations = finalized_by_lane.get(lane.id, [])
+        lane_evaluations = ta_evaluations_by_lane.get(lane.id, [])
         lane_final = [
             Fraction(evaluation.final_score)
             for evaluation in lane_evaluations
@@ -418,17 +420,16 @@ def _build_analytics(
             break_status = None
             pending_break_ends_at = None
         else:
-            (
-                on_break,
-                break_ends_at,
-                break_status,
-                pending_break_ends_at,
-            ) = lane_break_view_state(
+            break_state = lane_break_view_state(
                 lane,
                 slots=lane_slots,
                 session=session,
                 now=now,
             )
+            on_break = break_state.on_break
+            break_ends_at = break_state.break_ends_at
+            break_status = break_state.break_status
+            pending_break_ends_at = break_state.pending_break_ends_at
         lanes_status.append(
             LaneLiveStatus(
                 lane_id=lane.id,
@@ -496,25 +497,27 @@ def get_ta_consistency_view(
         raise analytics_not_available(session)
 
     lanes = _load_lanes(db, session.id)
-    slots = _load_slots(db, session.id)
     criteria = _load_criteria(db, session.id)
     evaluations = _load_finalized_evaluations(db, session.id)
-    slot_by_id = {slot.id: slot for slot in slots}
 
-    finalized_by_lane: dict[int, list[Evaluation]] = {
+    lanes_by_ta_id = {lane.ta_id: lane for lane in lanes}
+    ta_evaluations_by_lane: dict[int, list[Evaluation]] = {
         lane.id: [] for lane in lanes
     }
     for evaluation in evaluations:
-        slot = slot_by_id.get(evaluation.slot_id)
-        if slot is not None and slot.lane_id in finalized_by_lane:
-            finalized_by_lane[slot.lane_id].append(evaluation)
+        lane = lanes_by_ta_id.get(evaluation.evaluator_id)
+        if lane is not None:
+            ta_evaluations_by_lane[lane.id].append(evaluation)
 
+    # The consistency session mean is computed only across Evaluations
+    # finalized by assigned TAs so instructor-finalized Evaluations cannot
+    # skew TA comparisons.
     overall_values_by_lane: dict[int, list[Fraction]] = {}
     all_final_values: list[Fraction] = []
     for lane in lanes:
         values = [
             Fraction(evaluation.final_score)
-            for evaluation in finalized_by_lane[lane.id]
+            for evaluation in ta_evaluations_by_lane[lane.id]
             if evaluation.final_score is not None
         ]
         overall_values_by_lane[lane.id] = values
@@ -534,7 +537,7 @@ def get_ta_consistency_view(
                 ta_full_name=lane.ta.full_name,
                 lane_id=lane.id,
                 lane_order=lane.lane_order,
-                evaluation_count=len(finalized_by_lane[lane.id]),
+                evaluation_count=len(ta_evaluations_by_lane[lane.id]),
                 average_final_score=_float_or_none(
                     _round_fraction(lane_average)
                     if lane_average is not None
@@ -551,7 +554,7 @@ def get_ta_consistency_view(
         percentages_by_lane: dict[int, list[Fraction]] = {lane.id: [] for lane in lanes}
         all_percentages: list[Fraction] = []
         for lane in lanes:
-            for evaluation in finalized_by_lane[lane.id]:
+            for evaluation in ta_evaluations_by_lane[lane.id]:
                 score_row = next(
                     (
                         score

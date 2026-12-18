@@ -44,7 +44,7 @@ and Break intervals, and is covered by deterministic clock-driven tests.
 
 **Decision:** an Evaluation Session can assign multiple TAs. Each TA owns one
 Lane — an ordered Slot sequence — and all ETA recalculation and queue
-mutations are scoped to that Lane. A single-TA session is simply one Lane.
+mutations are scoped to that Lane. A single-TA Evaluation Session is simply one Lane.
 
 **Why:** the domain requires multiple TAs to evaluate in parallel and asks
 for per-TA analytics and the TA Consistency View. Retrofitting a Lane
@@ -53,7 +53,7 @@ reworking the schema and the core algorithm. Lanes make TA ownership and row
 locking boundaries explicit: one in-progress Slot per Lane, one live Break
 per Lane, and per-Lane averages for analytics. Scheduled Breaks belong to a
 Lane, so different TAs can pause at different times inside the shared
-session window.
+Evaluation Session window.
 
 **Evidence:** [`ADR-0002`](adr/0002-sessions-run-parallel-ta-lanes.md),
 `lanes` / `slots.lane_id` / `lane_breaks.lane_id` in
@@ -93,8 +93,8 @@ same transaction. That is deliberate and audited as a system Queue Event
 ## 4. CSV Submission Import and Late Penalty
 
 **Decision:** staff upload a simple UTF-8 CSV multipart `file` or plain-text
-body with the exact header `reg_no,submitted_at` for a Session while it is
-`open` or `active`. The
+body with the exact header `reg_no,submitted_at` for an Evaluation Session while
+it is `open` or `active`. The
 backend normalizes registration numbers, interprets naive timestamps in the
 session's timezone (`Asia/Karachi` by default) and stores UTC
 `Slot.submission_time`, then returns and persists a per-row report:
@@ -136,7 +136,7 @@ keeping totals comparable out of 100; Decimal arithmetic avoids binary
 floating-point rounding inconsistencies that are hard to defend in a viva;
 a zero floor ensures a penalty never produces a negative mark. Tier
 validation at publish prevents impossible thresholds (descending/duplicate
-thresholds, out-of-range percentages) from being frozen into a session.
+thresholds, out-of-range percentages) from being frozen into an Evaluation Session.
 
 **Evidence:** `app/services/scoring.py`, `app/services/evaluations.py`, and
 `tests/test_evaluations.py` / `tests/test_late_penalty.py`.
@@ -220,10 +220,13 @@ Deadlines deterministic.
   expectations and corrupt in-progress marks. Draft is fully editable;
   `completed` is blocked until every booked Slot is terminal and no Slot is
   in progress.
-- **Transaction-safe Slot booking:** booking/assignment locks the Slot row
-  (`SELECT … FOR UPDATE`) and the partial unique `(session_id, student_id)`
-  index guarantees one Slot per student per session; concurrent last-Slot
-  attempts yield exactly one winner and `409 slot_not_available` for others.
+- **Transaction-safe Slot booking:** booking/cancel/manual assignment/Auto-assign
+  lock the Slot row (`SELECT … FOR UPDATE`) and the partial unique
+  `(session_id, student_id)` index guarantees one Slot per student per
+  Evaluation Session; concurrent last-Slot attempts yield exactly one winner and
+  `409 slot_not_available` for others. Those paths also lock the Evaluation
+  Session row before checking `open`, and the `open → active` transition takes the
+  same lock, so Slot changes cannot commit after activation.
 - **Auto-assign from a supplied list:** there is no course-enrollment table
   in scope, so staff provide registration numbers/emails; eligible students
   are shuffled through an injected RNG and fill free Slots without moving
@@ -232,9 +235,12 @@ Deadlines deterministic.
   seconds. Stateless HTTP is simple, survives unstable campus Wi-Fi, and is
   directly testable; the cost is bounded refresh latency.
 - **One Evaluation per Slot:** single-evaluator 1:1 records keep audit and
-  analytics clear; the TA Consistency View is informational only (flags
-  deviations beyond 15 percentage points, no accusation or automatic
-  action).
+  analytics clear; per-TA analytics and the TA Consistency View attribute
+  Evaluations by actual `evaluator_id` matching assigned TA user IDs, so
+  instructor-finalized grades are never attributed to a TA and are excluded from
+  the TA Consistency View mean (overall score distribution/penalty/export retain
+  all finalized Evaluations). The view is informational only (flags deviations
+  beyond 15 percentage points, no accusation or automatic action).
 - **Deliverable artefacts:** SQLAlchemy models + Alembic migrations
   (`0001`–`0010`), idempotent `seed-demo` CLI (demo instructor, 3 TAs, 25
   students, session with rubric/breaks/Slots/bookings, sample Submission

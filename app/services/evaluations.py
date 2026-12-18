@@ -485,6 +485,8 @@ def correct_finalized_evaluation(
     session, slot = _resolve_owner_slot(
         db, session_id=session_id, slot_id=slot_id, actor=actor
     )
+    if session.status != SessionStatus.ACTIVE.value:
+        raise session_not_active()
     evaluation = db.scalar(
         select(Evaluation)
         .where(Evaluation.slot_id == slot.id)

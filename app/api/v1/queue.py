@@ -3,6 +3,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Query
 
 from app.api.deps import DbSession, Now, require_roles
+from app.api.v1.evaluations import score_inputs_from_payload
 from app.models.session import Slot
 from app.models.user import Role, User
 from app.schemas.evaluation import CompleteEvaluationRequest
@@ -18,7 +19,6 @@ from app.schemas.queue import (
 )
 from app.schemas.session import SlotRead
 from app.services import live_queue as queue_service
-from app.services.evaluations import ScoreInput
 
 router = APIRouter(prefix="/sessions", tags=["queue"])
 
@@ -103,15 +103,7 @@ def complete_slot(
     current_user: StaffUser,
     payload: CompleteEvaluationRequest | None = None,
 ) -> SlotRead:
-    score_inputs: list[ScoreInput] | None = None
-    if payload is not None and payload.criterion_scores is not None:
-        score_inputs = [
-            ScoreInput(
-                criterion_id=item.criterion_id,
-                awarded_score=item.awarded_score,
-            )
-            for item in payload.criterion_scores
-        ]
+    score_inputs = score_inputs_from_payload(payload)
     slot = queue_service.complete_slot(
         db,
         session_id=session_id,
@@ -155,10 +147,10 @@ def read_lane_queue(
         session_status=snapshot.session.status_enum,
         slot_duration_mins=snapshot.session.slot_duration_mins,
         now=snapshot.now,
-        on_break=snapshot.on_break,
-        break_ends_at=snapshot.break_ends_at,
-        break_status=snapshot.break_status,
-        pending_break_ends_at=snapshot.pending_break_ends_at,
+        on_break=snapshot.break_state.on_break,
+        break_ends_at=snapshot.break_state.break_ends_at,
+        break_status=snapshot.break_state.break_status,
+        pending_break_ends_at=snapshot.break_state.pending_break_ends_at,
         in_progress_slot_id=snapshot.projection.in_progress_slot_id,
         current_projected_end=snapshot.projection.in_progress_projected_end,
         next_unresolved_slot_id=snapshot.projection.next_unresolved_slot_id,
@@ -189,10 +181,10 @@ def read_student_live_view(
         estimated_start=snapshot.estimated_start,
         slot_in_progress=snapshot.slot_in_progress,
         current_projected_end=snapshot.current_projected_end,
-        on_break=snapshot.on_break,
-        break_ends_at=snapshot.break_ends_at,
-        break_status=snapshot.break_status,
-        pending_break_ends_at=snapshot.pending_break_ends_at,
+        on_break=snapshot.break_state.on_break,
+        break_ends_at=snapshot.break_state.break_ends_at,
+        break_status=snapshot.break_state.break_status,
+        pending_break_ends_at=snapshot.break_state.pending_break_ends_at,
         slot=StudentLiveSlotRead.model_validate(snapshot.slot),
     )
 

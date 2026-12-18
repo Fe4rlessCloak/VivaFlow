@@ -58,6 +58,20 @@ def cancel_slot(
     return SlotRead.model_validate(slot)
 
 
+@router.get("/{session_id}/me/slot", response_model=SlotRead)
+def read_own_slot(
+    session_id: int,
+    db: DbSession,
+    current_user: StudentUser,
+) -> SlotRead:
+    slot = booking_service.get_own_slot(
+        db,
+        session_id=session_id,
+        student=current_user,
+    )
+    return SlotRead.model_validate(slot)
+
+
 @router.put("/{session_id}/slots/{slot_id}/assignment", response_model=SlotRead)
 def assign_slot(
     session_id: int,

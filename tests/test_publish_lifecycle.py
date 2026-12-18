@@ -494,7 +494,8 @@ def test_publish_rejects_window_that_cannot_fit_one_slot_per_lane(
     )
     error = assert_error_envelope(response, 422, "window_too_short")
     assert error["message"] == (
-        "The session window cannot fit at least one Slot for every Lane."
+        "The Evaluation Session window cannot fit at least one Slot for every "
+        "Lane."
     )
     detail = client.get(
         f"/api/v1/sessions/{too_short['id']}", headers=instructor_headers

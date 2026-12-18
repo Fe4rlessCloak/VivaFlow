@@ -1045,3 +1045,121 @@ def test_reinstate_after_auto_terminal_no_show_fits_and_stays_waiting(
     ]
     assert events[-1]["actor_id"] == env["ta_id"]
     assert events[-1]["reason"] == "Student arrived after all"
+
+
+def _start_in_progress_with_pending_break(
+    client, clock, env, student_headers, *, slot_id: int
+) -> None:
+    clock.current = _at(0)
+    checked = client.post(
+        f"/api/v1/sessions/{env['session_id']}/slots/{slot_id}/check-in",
+        headers=student_headers,
+    )
+    assert checked.status_code == 200, checked.text
+    clock.current = _at(1)
+    started = client.post(
+        f"/api/v1/sessions/{env['session_id']}/slots/{slot_id}/start",
+        headers=env["ta_headers"],
+    )
+    assert started.status_code == 200, started.text
+    clock.current = _at(2)
+    posted = client.post(
+        f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}/live-breaks",
+        headers=env["ta_headers"],
+        json={"duration_mins": 30},
+    )
+    assert posted.status_code == 201, posted.text
+    assert posted.json()["status"] == "pending"
+
+
+def test_auto_requeue_no_fit_with_pending_live_break_becomes_terminal(
+    client, clock
+) -> None:
+    env = _bootstrap_lane(client, clock, end_minutes=60)
+    _, a_headers = _register(client, "pend-auto-a")
+    _, b_headers = _register(client, "pend-auto-b")
+    first_id = env["slots"][0]["id"]
+    second_id = env["slots"][1]["id"]
+    _book(client, env, first_id, a_headers)
+    _book(client, env, second_id, b_headers)
+    _activate(client, env, clock)
+    _start_in_progress_with_pending_break(
+        client, clock, env, a_headers, slot_id=first_id
+    )
+
+    clock.current = _at(21)
+    queue = _queue(client, env)
+    b_slot = next(slot for slot in queue["slots"] if slot["id"] == second_id)
+    assert b_slot["status"] == "no_show"
+    assert b_slot["requeue_count"] == 0
+    events = _events(client, env)
+    assert [
+        (event["event_type"], event["slot_id"], event["actor_id"])
+        for event in events
+    ] == [
+        ("check_in", first_id, events[0]["actor_id"]),
+        ("start", first_id, env["ta_id"]),
+        ("no_show_auto", second_id, None),
+    ]
+
+
+def test_manual_requeue_no_fit_with_pending_live_break(client, clock) -> None:
+    env = _bootstrap_lane(client, clock, end_minutes=60)
+    _, a_headers = _register(client, "pend-manual-a")
+    _, b_headers = _register(client, "pend-manual-b")
+    first_id = env["slots"][0]["id"]
+    second_id = env["slots"][1]["id"]
+    _book(client, env, first_id, a_headers)
+    _book(client, env, second_id, b_headers)
+    _activate(client, env, clock)
+    _start_in_progress_with_pending_break(
+        client, clock, env, a_headers, slot_id=first_id
+    )
+
+    clock.current = _at(3)
+    response = client.post(
+        f"/api/v1/sessions/{env['session_id']}/slots/{second_id}/requeue",
+        headers=env["ta_headers"],
+        json={"reason": "Move behind window"},
+    )
+    assert_error_envelope(response, 409, "requeue_no_fit")
+    owner_view = client.get(
+        f"/api/v1/sessions/{env['session_id']}",
+        headers=env["instructor_headers"],
+    )
+    assert owner_view.status_code == 200, owner_view.text
+    second_slot = next(
+        slot
+        for slot in owner_view.json()["slots"]
+        if slot["id"] == second_id
+    )
+    assert second_slot["status"] == "waiting"
+    assert second_slot["queue_position"] == 2
+
+
+def test_reinstate_no_fit_with_pending_live_break(client, clock) -> None:
+    env = _bootstrap_lane(client, clock, end_minutes=60)
+    _, a_headers = _register(client, "pend-reinstate-a")
+    _, b_headers = _register(client, "pend-reinstate-b")
+    first_id = env["slots"][0]["id"]
+    second_id = env["slots"][1]["id"]
+    _book(client, env, first_id, a_headers)
+    _book(client, env, second_id, b_headers)
+    _activate(client, env, clock)
+    _start_in_progress_with_pending_break(
+        client, clock, env, a_headers, slot_id=first_id
+    )
+
+    clock.current = _at(3)
+    marked = client.post(
+        f"/api/v1/sessions/{env['session_id']}/slots/{second_id}/no-show",
+        headers=env["ta_headers"],
+        json={"reason": "Marked no-show"},
+    )
+    assert marked.status_code == 200, marked.text
+    reinstated = client.post(
+        f"/api/v1/sessions/{env['session_id']}/slots/{second_id}/reinstate",
+        headers=env["ta_headers"],
+        json={"reason": "Student returned"},
+    )
+    assert_error_envelope(reinstated, 409, "reinstate_no_fit")

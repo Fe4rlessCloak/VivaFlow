@@ -10,7 +10,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title=settings.app_name,
         version="0.1.0",
-        description="VivaFlow backend API for live lab evaluation sessions and queues.",
+        description="VivaFlow backend API for live lab Evaluation Sessions and queues.",
     )
     register_exception_handlers(app)
     app.include_router(api_router, prefix=settings.api_v1_prefix)

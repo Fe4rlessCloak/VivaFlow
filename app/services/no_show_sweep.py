@@ -15,8 +15,8 @@ from app.models.session import (
     Slot,
     SlotStatus,
 )
-from app.services.live_breaks import get_active_live_break_end
-from app.services.queue_engine import ProjectionSlot, project_lane
+from app.services.live_breaks import get_effective_break_end
+from app.services.queue_engine import LaneProjection, ProjectionSlot, project_lane
 from app.services.queue_events import record_queue_event
 
 
@@ -27,6 +27,46 @@ class RequeuePlan:
     projected_finish: datetime | None
     delta_minutes: int
     fit: bool
+
+
+def project_lane_with_breaks(
+    *,
+    session: EvaluationSession,
+    lane: Lane,
+    projection_slots: list[ProjectionSlot],
+    slots: list[Slot],
+    now: datetime,
+) -> LaneProjection:
+    """Project Slots with every active/pending/scheduled Break effect."""
+    return project_lane(
+        projection_slots,
+        now=now,
+        slot_duration_mins=session.slot_duration_mins,
+        active_break_end=get_effective_break_end(
+            lane, slots=slots, session=session, now=now
+        ),
+    )
+
+
+def check_projected_fit(
+    *,
+    session: EvaluationSession,
+    lane: Lane,
+    projection_slots: list[ProjectionSlot],
+    slots: list[Slot],
+    target_slot_id: int,
+    now: datetime,
+) -> tuple[datetime | None, bool]:
+    """Return ``(projected_finish, fits_before_end)`` for a Slot change."""
+    projection = project_lane_with_breaks(
+        session=session,
+        lane=lane,
+        projection_slots=projection_slots,
+        slots=slots,
+        now=now,
+    )
+    finish = projection.projected_finishes.get(target_slot_id)
+    return finish, finish is not None and finish <= session.end_time
 
 
 def effective_floor(slot: Slot) -> datetime:
@@ -78,14 +118,14 @@ def plan_requeue(
                 booked_floor_start=floor,
             )
         )
-    projection = project_lane(
-        projection_slots,
+    finish, fit = check_projected_fit(
+        session=session,
+        lane=lane,
+        projection_slots=projection_slots,
+        slots=candidate_order,
+        target_slot_id=slot.id,
         now=now,
-        slot_duration_mins=session.slot_duration_mins,
-        active_break_end=get_active_live_break_end(lane, now),
     )
-    finish = projection.projected_finishes.get(slot.id)
-    fit = finish is not None and finish <= session.end_time
     return RequeuePlan(
         ordered=candidate_order,
         new_floor=new_floor,
@@ -120,7 +160,7 @@ def sweep_lane_no_shows(
     slots: list[Slot],
     now: datetime,
 ) -> bool:
-    """Lazily resolve overdue waiting Slots for an active Session (ADR-0003)."""
+    """Lazily resolve overdue waiting Slots for an active Evaluation Session (ADR-0003)."""
     if session.status != SessionStatus.ACTIVE.value:
         return False
     grace = timedelta(minutes=session.grace_minutes)

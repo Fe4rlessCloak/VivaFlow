@@ -2,7 +2,7 @@
 
 All finalization math uses ``Decimal`` with ``ROUND_HALF_UP`` and quantizes
 to two decimal places. Late Penalty tiers are selected from the Slot's
-Submission Import timestamp against the Session's Submission Deadline.
+Submission Import timestamp against the Evaluation Session's Submission Deadline.
 """
 
 from dataclasses import dataclass

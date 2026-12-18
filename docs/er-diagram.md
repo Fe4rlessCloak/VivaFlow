@@ -199,23 +199,24 @@ erDiagram
 ## Relationship notes
 
 - **Users** are the only account table. `evaluation_sessions.instructor_id`
-  owns a session; `lanes.ta_id` assigns one TA per Lane;
+  owns an Evaluation Session; `lanes.ta_id` assigns one TA per Lane;
   `slots.student_id` is nullable until booked; `evaluations.evaluator_id`
   is the TA or instructor who finalized the Evaluation.
 - **Evaluation Session → Lane** is one-to-many, constrained unique on
-  `(session_id, ta_id)` and `(session_id, lane_order)`. All sessions have at
-  least one Lane once published; a single-TA session is one Lane.
+  `(session_id, ta_id)` and `(session_id, lane_order)`. All Evaluation Sessions
+  have at least one Lane once published; a single-TA Evaluation Session is one
+  Lane.
 - **Lane → Lane Break** is one-to-many. Scheduled Breaks (`break_type =
   'scheduled'`) use either `(after_slot_number, duration_mins)` or
   `(starts_at, ends_at)`, with at most two scheduled Breaks per Lane enforced
   by the API. Live Breaks (`break_type = 'live'`) carry `status`, `actor_id`
   and `note`; a partial unique index (`uq_lane_breaks_one_open_live`) allows
   at most one `pending`/`active` live Break per Lane.
-- **Slot** belongs to exactly one Lane and one Session. Slot status
+- **Slot** belongs to exactly one Lane and one Evaluation Session. Slot status
   transitions are enforced by the API and check constraint. Unique
   constraints: `(lane_id, slot_number)` and a partial unique index
   `uq_slots_session_student` on `(session_id, student_id) WHERE student_id IS
-  NOT NULL` (one non-cancelled Slot per student per session).
+  NOT NULL` (one non-cancelled Slot per student per Evaluation Session).
   `booked_floor_start` is the Hybrid engine's booked floor; after a Re-queue
   it resets to the new grid position's time. `scheduled_start` stays on the
   Lane's fixed booked grid.
@@ -224,17 +225,17 @@ erDiagram
   NULL`; completing the Slot finalizes it in the same transaction.
 - **Evaluation → Criterion Score** is one-to-many, unique on
   `(evaluation_id, criterion_id)`. **Rubric Criterion → Criterion Score** is
-  one-to-many. **Rubric Criteria** belong to a Session; API validation
-  requires weights to total exactly 100% at publish.
-- **Queue Events** reference a Session, Lane, optional Slot and optional
-  User actor (`NULL` = system actor for the lazy no-show sweep and natural
-  live-Break expiry). They are
+  one-to-many. **Rubric Criteria** belong to an Evaluation Session; API
+  validation requires weights to total exactly 100% at publish.
+- **Queue Events** reference an Evaluation Session, Lane, optional Slot and
+  optional User actor (`NULL` = system actor for the lazy no-show sweep and
+  natural live-Break expiry). They are
   append-only: there is no `updated_at` and no update/delete API.
 - **Score Audit Logs** reference an Evaluation, the acting User, an optional
   Rubric Criterion (for `criterion_score` entries), and store previous/new
   values as JSONB. They are append-only: no `updated_at`, no mutation API.
   `changed_at` comes from the injectable clock.
-- **Submission Imports** record a staff CSV upload by a Session user;
+- **Submission Imports** record a staff CSV upload by an Evaluation Session user;
   **Submission Import Rows** persist the per-row outcome report and optional
   matched student/Slot/Lane IDs. Rows are immutable report entries (no
   timestamp mixin) and cascade with their import.

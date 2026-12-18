@@ -25,7 +25,7 @@ from app.services.access import (
 )
 from app.services.live_breaks import (
     activate_pending_live_break,
-    get_active_live_break_end,
+    get_active_break_end,
     lane_on_break,
 )
 from app.services.no_show_sweep import sweep_lane_no_shows
@@ -149,7 +149,9 @@ def start_slot(
         )
         raise slot_not_next(blocking_id)
 
-    break_end = get_active_live_break_end(lane, now)
+    break_end = get_active_break_end(
+        lane, slots=slots, session=session, now=now
+    )
     if break_end is not None and break_end > now:
         raise lane_on_break(break_end)
 

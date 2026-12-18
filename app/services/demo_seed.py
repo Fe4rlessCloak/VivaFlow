@@ -126,10 +126,10 @@ def _seed_demo_accounts(
 
 
 def _local_window(now: datetime) -> tuple[datetime, datetime, datetime, ZoneInfo]:
-    """Return UTC start/end/deadline for tomorrow 09:00–12:00 session time.
+    """Return UTC start/end/deadline for tomorrow 09:00–12:00 local time.
 
-    The demo session is scheduled for the next local day so an instructor can
-    immediately start it and run the live queue flow.
+    The demo Evaluation Session is scheduled for the next local day so an
+    instructor can immediately start it and run the live queue flow.
     """
     tz = ZoneInfo(DEMO_TIMEZONE)
     local_today = to_utc(now).astimezone(tz).date()
@@ -172,7 +172,7 @@ def _build_demo_csv(
         lines.append(f"{student.registration_number},{late_10}")
     for student in DEMO_STUDENTS[9:12]:
         lines.append(f"{student.registration_number},{late_20}")
-    # Registered student who is not booked in this session.
+    # Registered student who is not booked in this Evaluation Session.
     lines.append(f"{DEMO_STUDENTS[20].registration_number},{on_time}")
     # Unknown registration number.
     lines.append("FA23-BCS-999,2026-01-01T09:00:00")
@@ -230,9 +230,9 @@ def seed_demo(
 ) -> DemoSeedResult:
     """Idempotently create the full local demo dataset in one transaction.
 
-    The session is owned by the demo instructor and identified by
+    The Evaluation Session is owned by the demo instructor and identified by
     ``(instructor_id, title, course_code)`` so a second run is a no-op for the
-    session and its children while still converging demo accounts.
+    Evaluation Session and its children while still converging demo accounts.
     """
     now = to_utc(now)
     results = _seed_demo_accounts(session, now=now)

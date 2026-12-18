@@ -18,7 +18,7 @@ def generate_lane_slots(
     slot_duration_mins: int,
     breaks: list[BreakSpec],
 ) -> list[tuple[int, datetime]]:
-    """Walk a Lane's session window and return deterministic Slot starts.
+    """Walk a Lane's Evaluation Session window and return deterministic Slot starts.
 
     Slots have length ``slot_duration_mins`` and are numbered from 1.
     Clock-window Breaks never overlap a Slot: when the next Slot would

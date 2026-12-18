@@ -1,6 +1,8 @@
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+import pytest
+
 from tests.helpers import (
     assert_error_envelope,
     auth_headers,
@@ -1128,3 +1130,152 @@ def test_live_break_validation_and_scheduled_break_crud_stays_separate(
         for lane in scheduler_view_after.json()["lanes"]
         for lane_break in lane["breaks"]
     )
+
+
+def test_post_live_break_triggers_lazy_sweep_before_recording_break(
+    client, clock
+) -> None:
+    env = _bootstrap_lane(client, clock, end_minutes=120)
+    _, student_headers = _register_student(client, "sweep-post")
+    slot_id = env["slots"][0]["id"]
+    _book(client, env["session_id"], slot_id, student_headers)
+    _activate(client, env["session_id"], env["instructor_headers"], clock)
+    clock.current = _at(6)
+
+    posted = _post_live_break(
+        client,
+        env["session_id"],
+        env["lane_id"],
+        env["ta_headers"],
+        {"duration_mins": 10},
+    )
+    assert posted.status_code == 201, posted.text
+
+    events = _events(client, env)
+    assert [
+        (event["event_type"], event["slot_id"], event["actor_id"])
+        for event in events
+    ] == [
+        ("requeue", slot_id, None),
+        ("live_break_start", None, env["ta_id"]),
+    ]
+    queue = _lane_queue(client, env)
+    moved = next(slot for slot in queue["slots"] if slot["id"] == slot_id)
+    assert moved["status"] == "waiting"
+    assert moved["requeue_count"] == 1
+    assert moved["queue_position"] == 4
+
+
+@pytest.mark.parametrize("action", ["end", "cancel"])
+def test_closing_live_break_triggers_lazy_sweep_before_recording_event(
+    client, clock, action: str
+) -> None:
+    env = _bootstrap_lane(client, clock, end_minutes=120)
+    _, student_headers = _register_student(client, "sweep-close")
+    slot_id = env["slots"][0]["id"]
+    _book(client, env["session_id"], slot_id, student_headers)
+    _activate(client, env["session_id"], env["instructor_headers"], clock)
+
+    clock.current = _at(1)
+    posted = _post_live_break(
+        client,
+        env["session_id"],
+        env["lane_id"],
+        env["ta_headers"],
+        {"duration_mins": 60},
+    )
+    assert posted.status_code == 201, posted.text
+    break_id = posted.json()["id"]
+
+    clock.current = _at(6)
+    if action == "end":
+        response = _end_live_break(
+            client,
+            env["session_id"],
+            env["lane_id"],
+            break_id,
+            env["ta_headers"],
+        )
+    else:
+        response = _cancel_live_break(
+            client,
+            env["session_id"],
+            env["lane_id"],
+            break_id,
+            env["ta_headers"],
+        )
+    assert response.status_code == 200, response.text
+
+    events = _events(client, env)
+    assert [
+        (event["event_type"], event["slot_id"], event["actor_id"])
+        for event in events
+    ] == [
+        ("live_break_start", None, env["ta_id"]),
+        ("requeue", slot_id, None),
+        (f"live_break_{action}", None, env["ta_id"]),
+    ]
+    queue = _lane_queue(client, env)
+    moved = next(slot for slot in queue["slots"] if slot["id"] == slot_id)
+    assert moved["status"] == "waiting"
+    assert moved["requeue_count"] == 1
+
+
+@pytest.mark.parametrize(
+    ("breaks", "label"),
+    [
+        (
+            [
+                {
+                    "starts_at": _iso(_at(15)),
+                    "ends_at": _iso(_at(25)),
+                }
+            ],
+            "clock-window",
+        ),
+        (
+            [{"after_slot_number": 1, "duration_mins": 10}],
+            "after-slot",
+        ),
+    ],
+)
+def test_scheduled_break_blocks_start_and_pushes_checked_in_eta(
+    client, clock, breaks: list[dict[str, Any]], label: str
+) -> None:
+    env = _bootstrap_lane(
+        client,
+        clock,
+        end_minutes=60,
+        slot_duration_mins=15,
+        breaks=breaks,
+    )
+    assert env["slots"][0]["scheduled_start"] == _iso(_at(0))
+    _, student_headers = _register_student(client, f"sched-{label}")
+    slot_id = env["slots"][0]["id"]
+    _book(client, env["session_id"], slot_id, student_headers)
+    _activate(client, env["session_id"], env["instructor_headers"], clock)
+
+    clock.current = _at(2)
+    checked = _check_in(
+        client, env["session_id"], slot_id, student_headers
+    )
+    assert checked.status_code == 200, checked.text
+
+    clock.current = _at(17)
+    assert _at(15) < clock.current < _at(25)
+    queue = _lane_queue(client, env)
+    slot = next(item for item in queue["slots"] if item["id"] == slot_id)
+    assert slot["status"] == "checked_in"
+    assert slot["estimated_start"] == _iso(_at(25))
+
+    live = _live(client, env["session_id"], student_headers)
+    assert live["estimated_start"] == _iso(_at(25))
+
+    blocked = _start(client, env["session_id"], slot_id, env["ta_headers"])
+    error = assert_error_envelope(blocked, 409, "lane_on_break")
+    assert datetime.fromisoformat(error["details"]["break_ends_at"]) == _at(25)
+
+    clock.current = _at(25)
+    allowed = _start(client, env["session_id"], slot_id, env["ta_headers"])
+    assert allowed.status_code == 200, allowed.text
+    assert allowed.json()["status"] == "in_progress"

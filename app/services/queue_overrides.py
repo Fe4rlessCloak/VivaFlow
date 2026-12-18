@@ -21,14 +21,14 @@ from app.services.access import (
     session_not_active,
     slot_not_found,
 )
-from app.services.live_breaks import get_active_live_break_end
 from app.services.no_show_sweep import (
     apply_requeue,
+    check_projected_fit,
     effective_floor,
     plan_requeue,
     sweep_lane_no_shows,
 )
-from app.services.queue_engine import ProjectionSlot, project_lane
+from app.services.queue_engine import ProjectionSlot
 from app.services.queue_errors import slot_not_markable_no_show
 from app.services.queue_events import record_queue_event
 from app.services.queue_projection import lock_lane_slots, recalculate_lane
@@ -124,7 +124,7 @@ def manual_requeue_slot(
             409,
             "requeue_no_fit",
             "Slot cannot be re-queued because its projected finish would "
-            "exceed the Session end time.",
+            "exceed the Evaluation Session end time.",
             details={
                 "projected_finish": (
                     plan.projected_finish.isoformat()
@@ -191,19 +191,20 @@ def manual_reinstate_slot(
                 booked_floor_start=floor,
             )
         )
-    projection = project_lane(
-        projection_slots,
+    finish, fit = check_projected_fit(
+        session=session,
+        lane=lane,
+        projection_slots=projection_slots,
+        slots=slots,
+        target_slot_id=target.id,
         now=now,
-        slot_duration_mins=session.slot_duration_mins,
-        active_break_end=get_active_live_break_end(lane, now),
     )
-    finish = projection.projected_finishes.get(target.id)
-    if finish is None or finish > session.end_time:
+    if not fit:
         raise AppError(
             409,
             "reinstate_no_fit",
             "Slot cannot be reinstated because its projected finish would "
-            "exceed the Session end time.",
+            "exceed the Evaluation Session end time.",
             details={
                 "projected_finish": (
                     finish.isoformat() if finish is not None else None

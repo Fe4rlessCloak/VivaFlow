@@ -951,6 +951,60 @@ def test_audit_trail_is_chronological_scoped_paginated_and_append_only(
     assert after_attempts.json() == entries
 
 
+def test_completed_session_rejects_corrections_and_penalty_override(
+    client, clock
+) -> None:
+    env = _setup_finalized(client, clock)
+    original = env["evaluation"]
+
+    completed = client.post(
+        f"/api/v1/sessions/{env['session_id']}/complete",
+        headers=env["instructor_headers"],
+    )
+    assert completed.status_code == 200, completed.text
+
+    clock.current = _at(60)
+    code_id = _criterion_id(env, "Code")
+    score_attempt = _correct(
+        client,
+        env,
+        {
+            "criterion_scores": [
+                {"criterion_id": code_id, "awarded_score": 1}
+            ],
+            "reason": "After completion",
+        },
+    )
+    assert_error_envelope(score_attempt, 409, "session_not_active")
+
+    penalty_attempt = _correct(
+        client,
+        env,
+        {"penalty_percent": 0, "reason": "Override after completion"},
+    )
+    assert_error_envelope(penalty_attempt, 409, "session_not_active")
+
+    audit = _read_audit_logs(client, env)
+    assert audit.status_code == 200, audit.text
+    assert audit.json() == []
+
+    staff_read = _get_staff_evaluation(
+        client, env["session_id"], env["slot_id"], env["instructor_headers"]
+    )
+    assert staff_read == original
+
+    student_read = client.get(
+        f"/api/v1/sessions/{env['session_id']}/me/evaluation",
+        headers=env["student_headers"],
+    )
+    assert student_read.status_code == 200, student_read.text
+    body = student_read.json()
+    assert body["raw_weighted_score"] == original["raw_weighted_score"]
+    assert body["penalty_percent"] == original["penalty_percent"]
+    assert body["final_score"] == original["final_score"]
+    assert "feedback_notes" not in body
+
+
 def test_analytics_penalty_override_count_tracks_overridden_evaluations(
     client, clock
 ) -> None:
