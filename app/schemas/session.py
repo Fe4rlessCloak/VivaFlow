@@ -356,6 +356,8 @@ class PublicLaneRead(BaseModel):
 
     id: int
     lane_order: int
+    ta_id: int
+    ta_full_name: str
 
 
 class PublicSlotRead(BaseModel):

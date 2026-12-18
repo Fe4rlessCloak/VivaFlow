@@ -20,6 +20,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
 from app.models.mixins import TimestampMixin
+from app.models.user import User
 
 
 class SessionStatus(str, Enum):
@@ -183,6 +184,7 @@ class Lane(TimestampMixin, Base):
     lane_order: Mapped[int] = mapped_column(Integer, nullable=False)
 
     session: Mapped[EvaluationSession] = relationship(back_populates="lanes")
+    ta: Mapped[User] = relationship(foreign_keys=[ta_id])
     breaks: Mapped[list[LaneBreak]] = relationship(
         back_populates="lane",
         cascade="all, delete-orphan",
