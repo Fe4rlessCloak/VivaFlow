@@ -137,6 +137,7 @@ def read_lane_queue(
         on_break=snapshot.on_break,
         break_ends_at=snapshot.break_ends_at,
         in_progress_slot_id=snapshot.projection.in_progress_slot_id,
+        current_projected_end=snapshot.projection.in_progress_projected_end,
         next_unresolved_slot_id=snapshot.projection.next_unresolved_slot_id,
         slots=[_staff_slot_read(slot) for slot in snapshot.slots],
     )

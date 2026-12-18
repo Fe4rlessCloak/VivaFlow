@@ -50,6 +50,7 @@ class LaneQueueRead(BaseModel):
     on_break: bool = False
     break_ends_at: datetime | None = None
     in_progress_slot_id: int | None = None
+    current_projected_end: datetime | None = None
     next_unresolved_slot_id: int | None = None
     slots: list[StaffQueueSlotRead]
 

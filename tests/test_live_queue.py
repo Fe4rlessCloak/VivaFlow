@@ -367,6 +367,7 @@ def test_staff_lane_queue_view_lists_slots_with_identities_and_is_scoped(
         assert body["on_break"] is False
         assert body["break_ends_at"] is None
         assert body["in_progress_slot_id"] is None
+        assert body["current_projected_end"] is None
         assert body["next_unresolved_slot_id"] == env["slots"][0]["id"]
         assert [slot["id"] for slot in body["slots"]] == [
             slot["id"] for slot in env["slots"]
@@ -605,6 +606,7 @@ def test_start_marks_in_progress_and_records_event_with_projection(
     assert queue.status_code == 200, queue.text
     queue_body = queue.json()
     assert queue_body["in_progress_slot_id"] == first_slot_id
+    assert queue_body["current_projected_end"] == _iso(_at(17))
     assert queue_body["next_unresolved_slot_id"] == first_slot_id
     assert queue_body["slots"][0]["status"] == "in_progress"
     assert queue_body["slots"][1]["estimated_start"] == _iso(_at(17))
