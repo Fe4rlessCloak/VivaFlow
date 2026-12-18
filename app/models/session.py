@@ -8,6 +8,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
@@ -31,6 +32,15 @@ class SessionStatus(str, Enum):
 class BreakType(str, Enum):
     SCHEDULED = "scheduled"
     LIVE = "live"
+
+
+class SlotStatus(str, Enum):
+    OPEN = "open"
+    WAITING = "waiting"
+    CHECKED_IN = "checked_in"
+    IN_PROGRESS = "in_progress"
+    COMPLETED = "completed"
+    NO_SHOW = "no_show"
 
 
 class EvaluationSession(TimestampMixin, Base):
@@ -108,6 +118,11 @@ class EvaluationSession(TimestampMixin, Base):
         cascade="all, delete-orphan",
         order_by="Lane.lane_order, Lane.id",
     )
+    slots: Mapped[list[Slot]] = relationship(
+        back_populates="session",
+        cascade="all, delete-orphan",
+        order_by="Slot.lane_id, Slot.slot_number",
+    )
 
     @property
     def rubric_weight_total(self) -> Decimal:
@@ -173,6 +188,10 @@ class Lane(TimestampMixin, Base):
         cascade="all, delete-orphan",
         order_by="LaneBreak.id",
     )
+    slots: Mapped[list[Slot]] = relationship(
+        back_populates="lane",
+        order_by="Slot.slot_number",
+    )
 
 
 class LaneBreak(TimestampMixin, Base):
@@ -188,11 +207,17 @@ class LaneBreak(TimestampMixin, Base):
         ),
         CheckConstraint(
             "(after_slot_number IS NOT NULL "
+            "AND duration_mins IS NOT NULL "
             "AND starts_at IS NULL AND ends_at IS NULL) "
             "OR (after_slot_number IS NULL "
+            "AND duration_mins IS NULL "
             "AND starts_at IS NOT NULL AND ends_at IS NOT NULL "
             "AND ends_at > starts_at)",
             name="ck_lane_breaks_shape",
+        ),
+        CheckConstraint(
+            "duration_mins IS NULL OR duration_mins >= 1",
+            name="ck_lane_breaks_duration_mins",
         ),
     )
 
@@ -209,6 +234,7 @@ class LaneBreak(TimestampMixin, Base):
         server_default=BreakType.SCHEDULED.value,
     )
     after_slot_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    duration_mins: Mapped[int | None] = mapped_column(Integer, nullable=True)
     starts_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -217,3 +243,88 @@ class LaneBreak(TimestampMixin, Base):
     )
 
     lane: Mapped[Lane] = relationship(back_populates="breaks")
+
+
+class Slot(TimestampMixin, Base):
+    __tablename__ = "slots"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('open', 'waiting', 'checked_in', 'in_progress', "
+            "'completed', 'no_show')",
+            name="ck_slots_status",
+        ),
+        CheckConstraint("slot_number >= 1", name="ck_slots_slot_number"),
+        CheckConstraint(
+            "queue_position >= 1", name="ck_slots_queue_position"
+        ),
+        CheckConstraint("requeue_count >= 0", name="ck_slots_requeue_count"),
+        UniqueConstraint(
+            "lane_id", "slot_number", name="uq_slots_lane_slot_number"
+        ),
+        Index(
+            "ix_slots_session_id_lane_id_status",
+            "session_id",
+            "lane_id",
+            "status",
+        ),
+        Index(
+            "ix_slots_lane_id_queue_position", "lane_id", "queue_position"
+        ),
+        Index("ix_slots_student_id", "student_id"),
+        Index(
+            "uq_slots_session_student",
+            "session_id",
+            "student_id",
+            unique=True,
+            postgresql_where=text("student_id IS NOT NULL"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    session_id: Mapped[int] = mapped_column(
+        ForeignKey("evaluation_sessions.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    lane_id: Mapped[int] = mapped_column(
+        ForeignKey("lanes.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    student_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    slot_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    queue_position: Mapped[int] = mapped_column(Integer, nullable=False)
+    scheduled_start: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    estimated_start: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    check_in_time: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    submission_time: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    actual_start: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    actual_end: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    status: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default=SlotStatus.OPEN.value,
+        server_default=SlotStatus.OPEN.value,
+    )
+    requeue_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+
+    session: Mapped[EvaluationSession] = relationship(back_populates="slots")
+    lane: Mapped[Lane] = relationship(back_populates="slots")

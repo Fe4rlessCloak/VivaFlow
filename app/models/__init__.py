@@ -6,6 +6,8 @@ from app.models.session import (
     LaneBreak,
     RubricCriterion,
     SessionStatus,
+    Slot,
+    SlotStatus,
 )
 from app.models.user import Role, User
 
@@ -17,6 +19,8 @@ __all__ = [
     "Role",
     "RubricCriterion",
     "SessionStatus",
+    "Slot",
+    "SlotStatus",
     "TimestampMixin",
     "User",
 ]

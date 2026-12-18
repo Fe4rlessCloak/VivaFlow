@@ -11,7 +11,7 @@ from pydantic import (
     model_validator,
 )
 
-from app.models.session import BreakType, SessionStatus
+from app.models.session import BreakType, SessionStatus, SlotStatus
 
 
 class StrictRequest(BaseModel):
@@ -210,6 +210,7 @@ class LaneUpdate(StrictRequest):
 
 class LaneBreakCreate(StrictRequest):
     after_slot_number: int | None = Field(default=None, ge=1)
+    duration_mins: int | None = Field(default=None, ge=1)
     starts_at: datetime | None = None
     ends_at: datetime | None = None
 
@@ -231,7 +232,14 @@ class LaneBreakCreate(StrictRequest):
             raise ValueError(
                 "Break must specify either after_slot_number or a clock window."
             )
-        if has_window:
+        if has_after_slot:
+            if self.duration_mins is None:
+                raise ValueError("After-slot breaks require duration_mins.")
+        else:
+            if self.duration_mins is not None:
+                raise ValueError(
+                    "Clock-window breaks must not specify duration_mins."
+                )
             if self.starts_at is None or self.ends_at is None:
                 raise ValueError(
                     "Clock-window breaks require both starts_at and ends_at."
@@ -243,6 +251,7 @@ class LaneBreakCreate(StrictRequest):
 
 class LaneBreakUpdate(StrictRequest):
     after_slot_number: int | None = Field(default=None, ge=1)
+    duration_mins: int | None = Field(default=None, ge=1)
     starts_at: datetime | None = None
     ends_at: datetime | None = None
 
@@ -261,6 +270,12 @@ class LaneBreakUpdate(StrictRequest):
             raise ValueError(
                 "Break must specify either after_slot_number or a clock "
                 "window, not both."
+            )
+        if self.duration_mins is not None and (
+            self.starts_at is not None or self.ends_at is not None
+        ):
+            raise ValueError(
+                "Clock-window breaks must not specify duration_mins."
             )
         if (
             self.starts_at is not None
@@ -296,6 +311,7 @@ class LaneBreakRead(BaseModel):
     lane_id: int
     break_type: BreakType
     after_slot_number: int | None
+    duration_mins: int | None
     starts_at: datetime | None
     ends_at: datetime | None
     created_at: datetime
@@ -312,6 +328,59 @@ class LaneRead(BaseModel):
     breaks: list[LaneBreakRead]
     created_at: datetime
     updated_at: datetime
+
+
+class SlotRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    session_id: int
+    lane_id: int
+    student_id: int | None
+    slot_number: int
+    queue_position: int
+    scheduled_start: datetime
+    estimated_start: datetime | None
+    check_in_time: datetime | None
+    submission_time: datetime | None
+    actual_start: datetime | None
+    actual_end: datetime | None
+    status: SlotStatus
+    requeue_count: int
+    created_at: datetime
+    updated_at: datetime
+
+
+class PublicLaneRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    lane_order: int
+
+
+class PublicSlotRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    lane_id: int
+    slot_number: int
+    scheduled_start: datetime
+    status: SlotStatus
+
+
+class PublicSessionRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    title: str
+    course_code: str
+    start_time: datetime
+    end_time: datetime
+    slot_duration_mins: int
+    status: SessionStatus
+    timezone: str
+    lanes: list[PublicLaneRead]
+    slots: list[PublicSlotRead]
 
 
 class SessionRead(BaseModel):
@@ -333,5 +402,6 @@ class SessionRead(BaseModel):
     rubric_criteria: list[RubricCriterionRead]
     rubric_weight_total: float
     lanes: list[LaneRead]
+    slots: list[SlotRead]
     created_at: datetime
     updated_at: datetime
