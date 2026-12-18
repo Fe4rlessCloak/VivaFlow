@@ -104,10 +104,29 @@ def auto_assign(
     session = _get_authorized_session(db, session_id, actor)
     _ensure_open(session)
 
+    booked_student_ids = set(
+        db.scalars(
+            select(Slot.student_id).where(
+                Slot.session_id == session.id,
+                Slot.student_id.is_not(None),
+            )
+        ).all()
+    )
+
+    reported: dict[int, AutoAssignEntryRead] = {}
     eligible: list[tuple[int, str, User]] = []
     for row_number, raw_entry in enumerate(entries, start=1):
         user = _resolve_student(db, raw_entry)
         if user is None or user.role != Role.STUDENT.value:
+            continue
+        if user.id in booked_student_ids:
+            reported[row_number] = AutoAssignEntryRead(
+                row_number=row_number,
+                input=raw_entry,
+                outcome=AutoAssignOutcome.ALREADY_BOOKED,
+                student_id=user.id,
+                message="Student already holds a Slot in this Evaluation Session.",
+            )
             continue
         eligible.append((row_number, raw_entry, user))
 
@@ -121,27 +140,30 @@ def auto_assign(
 
     db.commit()
 
-    results: list[AutoAssignEntryRead] = []
-    for row_number, raw_entry, user in sorted(
-        eligible, key=lambda item: item[0]
-    ):
+    for row_number, raw_entry, user in eligible:
         slot = assigned.get(row_number)
         if slot is None:
-            continue
-        results.append(
-            AutoAssignEntryRead(
+            reported[row_number] = AutoAssignEntryRead(
                 row_number=row_number,
                 input=raw_entry,
-                outcome=AutoAssignOutcome.ASSIGNED,
+                outcome=AutoAssignOutcome.OVERFLOW,
                 student_id=user.id,
-                slot_id=slot.id,
-                lane_id=slot.lane_id,
-                slot_number=slot.slot_number,
-                scheduled_start=slot.scheduled_start,
-                message=f"Assigned to Slot {slot.slot_number}.",
+                message="No free Slot available.",
             )
+            continue
+        reported[row_number] = AutoAssignEntryRead(
+            row_number=row_number,
+            input=raw_entry,
+            outcome=AutoAssignOutcome.ASSIGNED,
+            student_id=user.id,
+            slot_id=slot.id,
+            lane_id=slot.lane_id,
+            slot_number=slot.slot_number,
+            scheduled_start=slot.scheduled_start,
+            message=f"Assigned to Slot {slot.slot_number}.",
         )
 
+    results = sorted(reported.values(), key=lambda entry: entry.row_number)
     counts = {outcome: 0 for outcome in AutoAssignOutcome}
     for entry in results:
         counts[entry.outcome] += 1

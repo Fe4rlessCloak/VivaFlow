@@ -45,6 +45,13 @@ def _register_student(client, suffix: str, *, reg_no: str | None = None):
     )
 
 
+def _login_student(client, suffix: str) -> dict[str, str]:
+    token = login_token(
+        client, f"student.{suffix}.a6@vivaflow.dev", "correct-horse-battery"
+    )
+    return auth_headers(token)
+
+
 def _create_open_session(
     client,
     clock,
@@ -210,3 +217,172 @@ def test_owner_instructor_auto_assigns_shuffled_students_to_free_slots_in_order(
     ]
     assert len(remaining_open) == 1
     assert remaining_open[0]["id"] == ordered_free[3]["id"]
+
+
+def test_auto_assign_never_moves_existing_bookings_and_reports_already_booked(
+    client, app, clock
+) -> None:
+    instructor_headers = _setup_instructor(client, clock)
+    session = _create_open_session(
+        client,
+        clock,
+        instructor_headers,
+        start_time="2026-01-20T09:00:00Z",
+        end_time="2026-01-20T10:00:00Z",
+        slot_duration_mins=15,
+    )
+    ordered_slots = _ordered_free_slots(session)
+    assert len(ordered_slots) == 4
+    prebooked = _register_student(client, "prebooked")
+    prebooked_headers = _login_student(client, "prebooked")
+    student_a = _register_student(client, "a")
+    student_b = _register_student(client, "b")
+
+    booked = client.post(
+        f"/api/v1/sessions/{session['id']}/slots/{ordered_slots[1]['id']}/book",
+        headers=prebooked_headers,
+    )
+    assert booked.status_code == 200, booked.text
+
+    _use_seed(app, 1)
+    # Seeded shuffle of [A, B] with random.Random(1) is [B, A].
+    response = client.post(
+        _auto_assign_url(session["id"]),
+        headers=instructor_headers,
+        json={
+            "entries": [
+                prebooked["registration_number"],
+                student_a["registration_number"],
+                student_b["registration_number"],
+            ]
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["summary"] == {
+        "total": 3,
+        "assigned": 2,
+        "already_booked": 1,
+        "unmatched": 0,
+        "ineligible": 0,
+        "invalid": 0,
+        "overflow": 0,
+    }
+    entries = body["entries"]
+    assert [entry["row_number"] for entry in entries] == [1, 2, 3]
+    already = entries[0]
+    assert already["input"] == prebooked["registration_number"]
+    assert already["outcome"] == "already_booked"
+    assert already["student_id"] == prebooked["id"]
+    assert already["slot_id"] is None
+    assert already["lane_id"] is None
+    assert already["slot_number"] is None
+    assert already["scheduled_start"] is None
+    assert isinstance(already["message"], str) and already["message"]
+
+    assert entries[1]["outcome"] == "assigned"
+    assert entries[1]["student_id"] == student_a["id"]
+    assert entries[1]["slot_id"] == ordered_slots[2]["id"]
+    assert entries[2]["outcome"] == "assigned"
+    assert entries[2]["student_id"] == student_b["id"]
+    assert entries[2]["slot_id"] == ordered_slots[0]["id"]
+
+    owner_view = client.get(
+        f"/api/v1/sessions/{session['id']}", headers=instructor_headers
+    )
+    assert owner_view.status_code == 200, owner_view.text
+    slots_by_id = {slot["id"]: slot for slot in owner_view.json()["slots"]}
+    prebooked_slot = slots_by_id[ordered_slots[1]["id"]]
+    assert prebooked_slot["status"] == "waiting"
+    assert prebooked_slot["student_id"] == prebooked["id"]
+    for student, slot in (
+        (student_a, ordered_slots[2]),
+        (student_b, ordered_slots[0]),
+    ):
+        stored = slots_by_id[slot["id"]]
+        assert stored["status"] == "waiting"
+        assert stored["student_id"] == student["id"]
+    open_slots = [
+        slot for slot in slots_by_id.values() if slot["status"] == "open"
+    ]
+    assert [slot["id"] for slot in open_slots] == [ordered_slots[3]["id"]]
+
+
+def test_auto_assign_reports_overflow_for_eligible_students_beyond_free_slots(
+    client, app, clock
+) -> None:
+    instructor_headers = _setup_instructor(client, clock)
+    session = _create_open_session(
+        client,
+        clock,
+        instructor_headers,
+        start_time="2026-01-20T09:00:00Z",
+        end_time="2026-01-20T09:30:00Z",
+        slot_duration_mins=15,
+    )
+    ordered_slots = _ordered_free_slots(session)
+    assert len(ordered_slots) == 2
+    students = {
+        suffix: _register_student(client, suffix) for suffix in ("a", "b", "c", "d")
+    }
+    _use_seed(app, 7)
+    # Seeded shuffle of [A, B, C, D] with random.Random(7) is [D, B, A, C].
+
+    response = client.post(
+        _auto_assign_url(session["id"]),
+        headers=instructor_headers,
+        json={
+            "entries": [
+                students[suffix]["registration_number"]
+                for suffix in ("a", "b", "c", "d")
+            ]
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["summary"] == {
+        "total": 4,
+        "assigned": 2,
+        "already_booked": 0,
+        "unmatched": 0,
+        "ineligible": 0,
+        "invalid": 0,
+        "overflow": 2,
+    }
+    entries = body["entries"]
+    assert [entry["row_number"] for entry in entries] == [1, 2, 3, 4]
+    assert [entry["input"] for entry in entries] == [
+        students[suffix]["registration_number"]
+        for suffix in ("a", "b", "c", "d")
+    ]
+    assert [entry["outcome"] for entry in entries] == [
+        "overflow",
+        "assigned",
+        "overflow",
+        "assigned",
+    ]
+    assert entries[1]["student_id"] == students["b"]["id"]
+    assert entries[1]["slot_id"] == ordered_slots[1]["id"]
+    assert entries[3]["student_id"] == students["d"]["id"]
+    assert entries[3]["slot_id"] == ordered_slots[0]["id"]
+    for index in (0, 2):
+        overflow_entry = entries[index]
+        assert overflow_entry["student_id"] == students[
+            ("a", "c")[index // 2]
+        ]["id"]
+        assert overflow_entry["slot_id"] is None
+        assert overflow_entry["lane_id"] is None
+        assert overflow_entry["slot_number"] is None
+        assert overflow_entry["scheduled_start"] is None
+        assert isinstance(overflow_entry["message"], str)
+        assert overflow_entry["message"]
+
+    owner_view = client.get(
+        f"/api/v1/sessions/{session['id']}", headers=instructor_headers
+    )
+    assert owner_view.status_code == 200, owner_view.text
+    slots_by_id = {slot["id"]: slot for slot in owner_view.json()["slots"]}
+    assert slots_by_id[ordered_slots[0]["id"]]["student_id"] == students["d"]["id"]
+    assert slots_by_id[ordered_slots[1]["id"]]["student_id"] == students["b"]["id"]
