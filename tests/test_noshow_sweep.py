@@ -80,6 +80,7 @@ def _bootstrap_lane(
         json={"title": "Viva", "max_score": 10, "weight_percent": 100},
     )
     assert response.status_code == 201, response.text
+    criterion_id = response.json()["id"]
 
     response = client.post(
         f"/api/v1/sessions/{session_id}/lanes",
@@ -139,6 +140,7 @@ def _bootstrap_lane(
         "ta_id": ta_id,
         "ta_headers": ta_headers,
         "lane_id": lane["id"],
+        "criterion_id": criterion_id,
         "session_id": session_id,
         "slots": slots,
         "second_ta": second_ta,
@@ -515,6 +517,15 @@ def test_start_and_complete_mutations_sweep_overdue_waiting_slots(
     response = client.post(
         f"/api/v1/sessions/{env['session_id']}/slots/{a_id}/complete",
         headers=env["ta_headers"],
+        json={
+            "criterion_scores": [
+                {
+                    "criterion_id": env["criterion_id"],
+                    "awarded_score": 10,
+                }
+            ],
+            "feedback_notes": "Queue test evaluation",
+        },
     )
     assert response.status_code == 200, response.text
     queue = _queue(client, env)

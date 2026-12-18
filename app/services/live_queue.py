@@ -1,5 +1,8 @@
+from __future__ import annotations
+
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import TYPE_CHECKING
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -19,6 +22,9 @@ from app.services.queue_engine import (
     ProjectionSlot,
     project_lane,
 )
+
+if TYPE_CHECKING:
+    from app.services.evaluations import ScoreInput
 
 UNRESOLVED_SLOT_STATUSES = (
     SlotStatus.WAITING.value,
@@ -705,7 +711,12 @@ def complete_slot(
     slot_id: int,
     actor: User,
     now: datetime,
+    score_inputs: list[ScoreInput] | None = None,
+    feedback_notes: str | None = None,
+    feedback_provided: bool = False,
 ) -> Slot:
+    from app.services.evaluations import finalize_evaluation_for_completion
+
     session, lane, slot = resolve_staff_slot_context(
         db, session_id=session_id, slot_id=slot_id, user=actor
     )
@@ -722,6 +733,16 @@ def complete_slot(
     if target.status != SlotStatus.IN_PROGRESS.value:
         raise slot_not_in_progress()
 
+    finalize_evaluation_for_completion(
+        db,
+        session=session,
+        slot=target,
+        actor=actor,
+        now=now,
+        criterion_scores=score_inputs,
+        feedback_notes=feedback_notes,
+        feedback_provided=feedback_provided,
+    )
     target.status = SlotStatus.COMPLETED.value
     target.actual_end = now
     target.updated_at = now
@@ -734,7 +755,6 @@ def complete_slot(
         actor_id=actor.id,
         now=now,
     )
-    # Ticket #10 finalizes the Slot's Evaluation in this same transaction.
     recalculate_lane(
         db, session=session, lane=lane, slots=slots, now=now
     )

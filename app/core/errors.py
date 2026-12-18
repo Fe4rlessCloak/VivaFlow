@@ -1,4 +1,5 @@
 import logging
+import math
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -46,6 +47,17 @@ def error_envelope(code: str, message: str, details: Any = None) -> dict[str, An
     return {"error": {"code": code, "message": message, "details": details}}
 
 
+def _json_safe(value: Any) -> Any:
+    """Replace non-finite floats so response serialization cannot fail."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
 async def app_error_handler(_: Request, exc: AppError) -> JSONResponse:
     return JSONResponse(
         status_code=exc.status_code,
@@ -78,7 +90,7 @@ async def validation_exception_handler(
         content=error_envelope(
             "validation_error",
             "Request validation failed",
-            jsonable_encoder(exc.errors()),
+            _json_safe(jsonable_encoder(exc.errors())),
         ),
     )
 
