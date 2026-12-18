@@ -53,10 +53,12 @@ def _get_session_slot(
     db: Session, session_id: int, slot_id: int
 ) -> Slot:
     slot = db.scalar(
-        select(Slot).where(
+        select(Slot)
+        .where(
             Slot.id == slot_id,
             Slot.session_id == session_id,
         )
+        .with_for_update()
     )
     if slot is None:
         raise _slot_not_found()

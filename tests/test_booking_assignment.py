@@ -1,7 +1,9 @@
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 import pytest
+from fastapi.testclient import TestClient
 
 from app.db.session import engine
 from app.models.user import Role
@@ -443,3 +445,130 @@ def test_student_booking_boundaries_block_staff_and_other_students(
         headers=student_a_headers,
     )
     assert_error_envelope(missing_slot, 404, "slot_not_found")
+
+
+def test_concurrent_attempts_for_last_free_slot_have_exactly_one_winner(
+    client, app, clock
+) -> None:
+    instructor_headers = _setup_instructor(client, clock)
+    session = _create_open_session(
+        client,
+        clock,
+        instructor_headers,
+        start_time="2026-01-20T09:00:00Z",
+        end_time="2026-01-20T09:15:00Z",
+        slot_duration_mins=15,
+    )
+    slot_ids = _free_slot_ids(
+        client, instructor_headers, session["id"]
+    )
+    assert len(slot_ids) == 1
+    slot_id = slot_ids[0]
+
+    contenders = []
+    for index in range(6):
+        user, headers = _register_and_login_student(client, f"race{index}")
+        contenders.append((user, headers))
+
+    barrier = threading.Barrier(len(contenders))
+    url = f"/api/v1/sessions/{session['id']}/slots/{slot_id}/book"
+
+    def attempt(headers: dict[str, str]):
+        with TestClient(app) as parallel_client:
+            barrier.wait(timeout=10)
+            return parallel_client.post(url, headers=headers)
+
+    with ThreadPoolExecutor(max_workers=len(contenders)) as pool:
+        responses = list(
+            pool.map(attempt, [headers for _, headers in contenders])
+        )
+
+    winners = [
+        (index, response)
+        for index, response in enumerate(responses)
+        if response.status_code == 200
+    ]
+    losers = [
+        (index, response)
+        for index, response in enumerate(responses)
+        if response.status_code != 200
+    ]
+    assert len(winners) == 1, [
+        (response.status_code, response.text) for response in responses
+    ]
+    assert len(losers) == len(contenders) - 1
+    for _, response in losers:
+        assert_error_envelope(response, 409, "slot_not_available")
+
+    winner_index, winner_response = winners[0]
+    winner_user, winner_headers = contenders[winner_index]
+    assert winner_response.json()["student_id"] == winner_user["id"]
+    assert winner_response.json()["status"] == "waiting"
+
+    owner_view = client.get(
+        f"/api/v1/sessions/{session['id']}", headers=instructor_headers
+    )
+    assert owner_view.status_code == 200
+    slots = owner_view.json()["slots"]
+    assert len(slots) == 1
+    assert slots[0]["id"] == slot_id
+    assert slots[0]["status"] == "waiting"
+    assert slots[0]["student_id"] == winner_user["id"]
+
+    winner_browse = client.get(
+        f"/api/v1/sessions/{session['id']}", headers=winner_headers
+    )
+    assert winner_browse.status_code == 200
+    assert winner_browse.json()["slots"] == []
+
+
+def test_concurrent_same_student_bookings_of_two_slots_are_rejected_by_unique_rule(
+    client, app, clock
+) -> None:
+    instructor_headers = _setup_instructor(client, clock)
+    session = _create_open_session(client, clock, instructor_headers)
+    student, student_headers = _register_and_login_student(client, "doublerace")
+    slot_ids = _free_slot_ids(client, student_headers, session["id"])
+    first_slot_id, second_slot_id = slot_ids[0], slot_ids[1]
+
+    barrier = threading.Barrier(2)
+    urls = [
+        f"/api/v1/sessions/{session['id']}/slots/{first_slot_id}/book",
+        f"/api/v1/sessions/{session['id']}/slots/{second_slot_id}/book",
+    ]
+
+    def attempt(url: str):
+        with TestClient(app) as parallel_client:
+            barrier.wait(timeout=10)
+            return parallel_client.post(url, headers=student_headers)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(attempt, urls))
+
+    statuses = sorted(response.status_code for response in responses)
+    assert statuses == [200, 409]
+    success = next(response for response in responses if response.status_code == 200)
+    conflict = next(response for response in responses if response.status_code == 409)
+    assert_error_envelope(conflict, 409, "already_booked")
+    assert success.json()["student_id"] == student["id"]
+    assert success.json()["status"] == "waiting"
+
+    owner_view = client.get(
+        f"/api/v1/sessions/{session['id']}", headers=instructor_headers
+    )
+    assert owner_view.status_code == 200
+    booked_slots = [
+        slot
+        for slot in owner_view.json()["slots"]
+        if slot["student_id"] == student["id"]
+    ]
+    assert len(booked_slots) == 1
+    assert booked_slots[0]["id"] == success.json()["id"]
+    assert booked_slots[0]["status"] == "waiting"
+    remaining_open = [
+        slot
+        for slot in owner_view.json()["slots"]
+        if slot["id"] in {first_slot_id, second_slot_id}
+        and slot["status"] == "open"
+    ]
+    assert len(remaining_open) == 1
