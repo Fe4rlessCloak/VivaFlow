@@ -1,5 +1,9 @@
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any
+
+from fastapi.testclient import TestClient
 
 from tests.helpers import (
     assert_error_envelope,
@@ -1236,6 +1240,66 @@ def test_student_evaluation_privacy_hides_drafts_peers_and_feedback(
     assert "SECRET FINAL FEEDBACK" not in live_after.text
     assert "raw_weighted_score" not in live_after.text
     assert "final_score" not in live_after.text
+
+
+def test_concurrent_complete_finalizes_evaluation_once(client, app, clock) -> None:
+    env = _prepare_in_progress(client, clock)
+    code_id = _criterion_id(env, "Code")
+    viva_id = _criterion_id(env, "Viva")
+    clock.current = _at(15)
+    barrier = threading.Barrier(2)
+    url = (
+        f"/api/v1/sessions/{env['session_id']}/slots/{env['slot_id']}/complete"
+    )
+    payload = {
+        "criterion_scores": [
+            {"criterion_id": code_id, "awarded_score": 8},
+            {"criterion_id": viva_id, "awarded_score": 5},
+        ],
+        "feedback_notes": "Concurrent finalization",
+    }
+
+    def attempt():
+        with TestClient(app) as parallel_client:
+            barrier.wait(timeout=10)
+            return parallel_client.post(
+                url, headers=env["ta_headers"], json=payload
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(lambda _: attempt(), range(2)))
+
+    statuses = sorted(response.status_code for response in responses)
+    assert statuses == [200, 409]
+    loser = next(
+        response for response in responses if response.status_code == 409
+    )
+    assert_error_envelope(loser, 409, "slot_not_in_progress")
+
+    events = client.get(
+        f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}/queue-events",
+        headers=env["instructor_headers"],
+    )
+    assert events.status_code == 200, events.text
+    assert [event["event_type"] for event in events.json()] == [
+        "check_in",
+        "start",
+        "complete",
+    ]
+    final = _get_staff_evaluation(
+        client, env["session_id"], env["slot_id"], env["ta_headers"]
+    )
+    assert final.status_code == 200, final.text
+    body = final.json()
+    assert body["finalized"] is True
+    assert body["raw_weighted_score"] == 62.0
+    assert body["final_score"] == 62.0
+    assert body["feedback_notes"] == "Concurrent finalization"
+    student_read = _get_student_evaluation(
+        client, env["session_id"], env["student_headers"]
+    )
+    assert student_read.status_code == 200, student_read.text
+    assert student_read.json()["id"] == body["id"]
 
 
 def test_draft_scores_and_feedback_can_be_saved_and_updated_before_finalization(
