@@ -253,7 +253,6 @@ def test_finalized_corrections_enforce_owner_permission_and_validation(
         client, clock, second_ta_suffix="two", suffix="perm"
     )
     code_id = _criterion_id(env, "Code")
-    viva_id = _criterion_id(env, "Viva")
     _, other_instructor_headers = _provision_other_instructor(client, clock)
     _, unassigned_ta_headers = _provision_unassigned_ta(client, clock)
     original = env["evaluation"]
@@ -402,14 +401,13 @@ def test_finalized_corrections_enforce_owner_permission_and_validation(
     )
     assert unchanged == original
     assert _read_audit_logs(client, env).json() == []
-    assert viva_id != code_id
 
 
 def test_correction_requires_finalized_evaluation_and_preserves_draft_flow(
     client, clock
 ) -> None:
     env = _bootstrap(client, clock)
-    student, student_headers = _register_student(client, "draft")
+    _, student_headers = _register_student(client, "draft")
     code_id = _criterion_id(env, "Code")
     viva_id = _criterion_id(env, "Viva")
     slot_id = env["slots"][0]["id"]
@@ -491,7 +489,6 @@ def test_correction_requires_finalized_evaluation_and_preserves_draft_flow(
         headers=env["ta_headers"],
     )
     assert_error_envelope(ta_locked, 403, "forbidden")
-    assert student["id"] != env["ta_id"]
 
 
 def test_owner_overrides_penalty_percent_with_validation_and_zero_floor(
