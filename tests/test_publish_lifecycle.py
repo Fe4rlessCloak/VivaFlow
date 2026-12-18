@@ -1,13 +1,15 @@
 import pytest
+from sqlalchemy import select
 
 from app.db.session import SessionLocal
-from app.models.session import EvaluationSession
+from app.models.session import EvaluationSession, Slot
 from app.models.user import Role
 from tests.helpers import (
     assert_error_envelope,
     auth_headers,
     login_token,
     provision_user,
+    register_student,
     session_payload,
 )
 
@@ -55,6 +57,20 @@ def _ta_headers(client, suffix: str) -> dict[str, str]:
         client, f"ta.{suffix}.t4@vivaflow.dev", "ta-password-123"
     )
     return auth_headers(token)
+
+
+def _register_and_login_student(
+    client, suffix: str = "one"
+) -> tuple[dict, dict[str, str]]:
+    email = f"student.{suffix}.t4@vivaflow.dev"
+    user = register_student(
+        client,
+        full_name=f"Student {suffix}",
+        registration_number=f"FA23-BCS-T4-{suffix.upper()}",
+        email=email,
+    )
+    token = login_token(client, email, "correct-horse-battery")
+    return user, auth_headers(token)
 
 
 def _create_session(client, headers, **overrides) -> dict:
@@ -511,3 +527,385 @@ def test_publish_rejects_window_that_cannot_fit_one_slot_per_lane(
         headers=instructor_headers,
     )
     assert_error_envelope(second, 422, "window_too_short")
+
+
+def test_published_session_configuration_is_frozen(
+    client, clock, instructor_headers
+) -> None:
+    session, lane, _ = _create_publishable_draft(
+        client, clock, instructor_headers
+    )
+    session_id = session["id"]
+    draft_detail = client.get(
+        f"/api/v1/sessions/{session_id}", headers=instructor_headers
+    ).json()
+    criterion_id = draft_detail["rubric_criteria"][0]["id"]
+    lane_break = _create_break(
+        client,
+        instructor_headers,
+        session_id,
+        lane["id"],
+        {"after_slot_number": 1, "duration_mins": 5},
+    )
+    other_ta = _provision_ta(clock, "frozen-other")
+
+    published = client.post(
+        f"/api/v1/sessions/{session_id}/publish",
+        headers=instructor_headers,
+    )
+    assert published.status_code == 200, published.text
+    frozen_detail = client.get(
+        f"/api/v1/sessions/{session_id}", headers=instructor_headers
+    ).json()
+    assert frozen_detail["status"] == "open"
+    assert len(frozen_detail["slots"]) > 0
+
+    mutations = [
+        (
+            "patch",
+            f"/api/v1/sessions/{session_id}",
+            {
+                "title": "Changed",
+                "course_code": "CSC999",
+                "start_time": "2026-01-21T09:00:00Z",
+                "end_time": "2026-01-21T12:00:00Z",
+                "slot_duration_mins": 30,
+                "grace_minutes": 10,
+                "requeue_window": 1,
+                "submission_deadline": "2026-01-21T23:59:00Z",
+                "penalty_tiers": [{"min_late_minutes": 1, "penalty_percent": 5}],
+                "timezone": "UTC",
+            },
+        ),
+        ("delete", f"/api/v1/sessions/{session_id}", None),
+        (
+            "post",
+            f"/api/v1/sessions/{session_id}/rubric-criteria",
+            {"title": "New", "max_score": 10, "weight_percent": 10},
+        ),
+        (
+            "patch",
+            f"/api/v1/sessions/{session_id}/rubric-criteria/{criterion_id}",
+            {"title": "Changed"},
+        ),
+        (
+            "put",
+            f"/api/v1/sessions/{session_id}/rubric-criteria/reorder",
+            {"criterion_ids": [criterion_id]},
+        ),
+        (
+            "delete",
+            f"/api/v1/sessions/{session_id}/rubric-criteria/{criterion_id}",
+            None,
+        ),
+        (
+            "post",
+            f"/api/v1/sessions/{session_id}/lanes",
+            {"ta_id": other_ta},
+        ),
+        (
+            "patch",
+            f"/api/v1/sessions/{session_id}/lanes/{lane['id']}",
+            {"ta_id": other_ta},
+        ),
+        (
+            "delete",
+            f"/api/v1/sessions/{session_id}/lanes/{lane['id']}",
+            None,
+        ),
+        (
+            "post",
+            f"/api/v1/sessions/{session_id}/lanes/{lane['id']}/breaks",
+            {"after_slot_number": 2, "duration_mins": 5},
+        ),
+        (
+            "patch",
+            f"/api/v1/sessions/{session_id}/lanes/{lane['id']}/breaks/{lane_break['id']}",
+            {"after_slot_number": 2, "duration_mins": 5},
+        ),
+        (
+            "delete",
+            f"/api/v1/sessions/{session_id}/lanes/{lane['id']}/breaks/{lane_break['id']}",
+            None,
+        ),
+    ]
+    for method, path, payload in mutations:
+        kwargs = {"headers": instructor_headers}
+        if payload is not None:
+            kwargs["json"] = payload
+        response = getattr(client, method)(path, **kwargs)
+        assert_error_envelope(response, 409, "session_not_draft")
+
+    still_frozen = client.get(
+        f"/api/v1/sessions/{session_id}", headers=instructor_headers
+    )
+    assert still_frozen.status_code == 200
+    assert still_frozen.json() == frozen_detail
+
+
+def test_publish_is_owner_instructor_only_and_cannot_repeat(
+    client, clock, instructor_headers
+) -> None:
+    session, _, _ = _create_publishable_draft(
+        client, clock, instructor_headers
+    )
+    session_id = session["id"]
+    _, student_headers = _register_and_login_student(client, "publish")
+    ta_headers = _ta_headers(client, "one")
+    other_instructor = _login_second_instructor(client, clock)
+
+    unauth = client.post(f"/api/v1/sessions/{session_id}/publish")
+    assert_error_envelope(unauth, 401, "not_authenticated")
+    student = client.post(
+        f"/api/v1/sessions/{session_id}/publish", headers=student_headers
+    )
+    assert_error_envelope(student, 403, "forbidden")
+    ta = client.post(
+        f"/api/v1/sessions/{session_id}/publish", headers=ta_headers
+    )
+    assert_error_envelope(ta, 403, "forbidden")
+    other = client.post(
+        f"/api/v1/sessions/{session_id}/publish",
+        headers=other_instructor,
+    )
+    assert_error_envelope(other, 404, "session_not_found")
+
+    published = client.post(
+        f"/api/v1/sessions/{session_id}/publish",
+        headers=instructor_headers,
+    )
+    assert published.status_code == 200, published.text
+    slot_count = len(published.json()["slots"])
+
+    repeat = client.post(
+        f"/api/v1/sessions/{session_id}/publish",
+        headers=instructor_headers,
+    )
+    assert_error_envelope(repeat, 409, "invalid_session_transition")
+    detail = client.get(
+        f"/api/v1/sessions/{session_id}", headers=instructor_headers
+    ).json()
+    assert detail["status"] == "open"
+    assert len(detail["slots"]) == slot_count
+
+
+def test_owner_transitions_session_through_manual_lifecycle(
+    client, clock, instructor_headers
+) -> None:
+    session, _, _ = _create_publishable_draft(
+        client, clock, instructor_headers
+    )
+    session_id = session["id"]
+
+    start_draft = client.post(
+        f"/api/v1/sessions/{session_id}/start",
+        headers=instructor_headers,
+    )
+    assert_error_envelope(start_draft, 409, "invalid_session_transition")
+
+    published = client.post(
+        f"/api/v1/sessions/{session_id}/publish",
+        headers=instructor_headers,
+    )
+    assert published.status_code == 200
+
+    complete_open = client.post(
+        f"/api/v1/sessions/{session_id}/complete",
+        headers=instructor_headers,
+    )
+    assert_error_envelope(complete_open, 409, "invalid_session_transition")
+
+    started = client.post(
+        f"/api/v1/sessions/{session_id}/start",
+        headers=instructor_headers,
+    )
+    assert started.status_code == 200, started.text
+    assert started.json()["status"] == "active"
+
+    start_active = client.post(
+        f"/api/v1/sessions/{session_id}/start",
+        headers=instructor_headers,
+    )
+    assert_error_envelope(start_active, 409, "invalid_session_transition")
+
+    publish_active = client.post(
+        f"/api/v1/sessions/{session_id}/publish",
+        headers=instructor_headers,
+    )
+    assert_error_envelope(publish_active, 409, "invalid_session_transition")
+
+    completed = client.post(
+        f"/api/v1/sessions/{session_id}/complete",
+        headers=instructor_headers,
+    )
+    assert completed.status_code == 200, completed.text
+    assert completed.json()["status"] == "completed"
+    assert all(
+        slot["status"] == "open" for slot in completed.json()["slots"]
+    )
+
+    complete_again = client.post(
+        f"/api/v1/sessions/{session_id}/complete",
+        headers=instructor_headers,
+    )
+    assert_error_envelope(complete_again, 409, "invalid_session_transition")
+    start_completed = client.post(
+        f"/api/v1/sessions/{session_id}/start",
+        headers=instructor_headers,
+    )
+    assert_error_envelope(start_completed, 409, "invalid_session_transition")
+
+    read = client.get(
+        f"/api/v1/sessions/{session_id}", headers=instructor_headers
+    )
+    assert read.status_code == 200
+    assert read.json()["status"] == "completed"
+
+
+def test_lifecycle_transitions_are_owner_instructor_only(
+    client, clock, instructor_headers
+) -> None:
+    session, _, _ = _create_publishable_draft(
+        client, clock, instructor_headers
+    )
+    session_id = session["id"]
+    published = client.post(
+        f"/api/v1/sessions/{session_id}/publish",
+        headers=instructor_headers,
+    )
+    assert published.status_code == 200
+    started = client.post(
+        f"/api/v1/sessions/{session_id}/start",
+        headers=instructor_headers,
+    )
+    assert started.status_code == 200
+
+    _, student_headers = _register_and_login_student(client, "life")
+    ta_headers = _ta_headers(client, "one")
+    other_instructor = _login_second_instructor(client, clock)
+    for action in ("start", "complete"):
+        unauth = client.post(f"/api/v1/sessions/{session_id}/{action}")
+        assert_error_envelope(unauth, 401, "not_authenticated")
+        student = client.post(
+            f"/api/v1/sessions/{session_id}/{action}",
+            headers=student_headers,
+        )
+        assert_error_envelope(student, 403, "forbidden")
+        ta = client.post(
+            f"/api/v1/sessions/{session_id}/{action}", headers=ta_headers
+        )
+        assert_error_envelope(ta, 403, "forbidden")
+        other = client.post(
+            f"/api/v1/sessions/{session_id}/{action}",
+            headers=other_instructor,
+        )
+        assert_error_envelope(other, 404, "session_not_found")
+
+    still_active = client.get(
+        f"/api/v1/sessions/{session_id}", headers=instructor_headers
+    )
+    assert still_active.json()["status"] == "active"
+
+
+@pytest.mark.parametrize("blocking_status", ["waiting", "checked_in", "in_progress"])
+def test_complete_rejected_while_booked_slot_is_not_terminal(
+    client, clock, instructor_headers, blocking_status
+) -> None:
+    session, _, _ = _create_publishable_draft(
+        client, clock, instructor_headers
+    )
+    session_id = session["id"]
+    published = client.post(
+        f"/api/v1/sessions/{session_id}/publish",
+        headers=instructor_headers,
+    )
+    assert published.status_code == 200
+    started = client.post(
+        f"/api/v1/sessions/{session_id}/start",
+        headers=instructor_headers,
+    )
+    assert started.status_code == 200
+    student, _ = _register_and_login_student(client, f"block-{blocking_status}")
+    with SessionLocal() as db:
+        slot = db.scalar(
+            select(Slot)
+            .where(Slot.session_id == session_id)
+            .order_by(Slot.lane_id, Slot.slot_number)
+        )
+        assert slot is not None
+        slot.student_id = student["id"]
+        slot.status = blocking_status
+        db.commit()
+
+    response = client.post(
+        f"/api/v1/sessions/{session_id}/complete",
+        headers=instructor_headers,
+    )
+
+    error = assert_error_envelope(
+        response, 409, "session_completion_blocked"
+    )
+    assert error["message"] == (
+        "Evaluation Session cannot be completed while booked Slots are not "
+        "terminal or a viva is in progress."
+    )
+    read = client.get(
+        f"/api/v1/sessions/{session_id}", headers=instructor_headers
+    )
+    assert read.json()["status"] == "active"
+
+
+def test_complete_allows_terminal_booked_and_unbooked_open_slots(
+    client, clock, instructor_headers
+) -> None:
+    session, _, _ = _create_publishable_draft(
+        client,
+        clock,
+        instructor_headers,
+        session_overrides={
+            "start_time": "2026-01-20T09:00:00Z",
+            "end_time": "2026-01-20T10:00:00Z",
+            "slot_duration_mins": 15,
+        },
+    )
+    session_id = session["id"]
+    published = client.post(
+        f"/api/v1/sessions/{session_id}/publish",
+        headers=instructor_headers,
+    )
+    assert published.status_code == 200
+    assert len(published.json()["slots"]) == 4
+    started = client.post(
+        f"/api/v1/sessions/{session_id}/start",
+        headers=instructor_headers,
+    )
+    assert started.status_code == 200
+    first_student, _ = _register_and_login_student(client, "terminal-one")
+    second_student, _ = _register_and_login_student(client, "terminal-two")
+    with SessionLocal() as db:
+        slots = db.scalars(
+            select(Slot)
+            .where(Slot.session_id == session_id)
+            .order_by(Slot.lane_id, Slot.slot_number)
+        ).all()
+        slots[0].student_id = first_student["id"]
+        slots[0].status = "completed"
+        slots[1].student_id = second_student["id"]
+        slots[1].status = "no_show"
+        db.commit()
+
+    completed = client.post(
+        f"/api/v1/sessions/{session_id}/complete",
+        headers=instructor_headers,
+    )
+
+    assert completed.status_code == 200, completed.text
+    assert completed.json()["status"] == "completed"
+    slot_states = {
+        slot["id"]: (slot["status"], slot["student_id"])
+        for slot in completed.json()["slots"]
+    }
+    assert slot_states[slots[0].id] == ("completed", first_student["id"])
+    assert slot_states[slots[1].id] == ("no_show", second_student["id"])
+    assert slot_states[slots[2].id] == ("open", None)
+    assert slot_states[slots[3].id] == ("open", None)

@@ -224,6 +224,57 @@ def publish_session(
     return SessionRead.model_validate(session)
 
 
+@router.post("/{session_id}/start", response_model=SessionRead)
+def start_session(
+    session_id: int,
+    db: DbSession,
+    now: Now,
+    current_user: InstructorUser,
+) -> SessionRead:
+    session = _get_owned_session(db, session_id, current_user)
+    _ensure_transition(session, SessionStatus.OPEN, SessionStatus.ACTIVE)
+    session.status = SessionStatus.ACTIVE.value
+    session.updated_at = now
+    db.commit()
+    db.refresh(session)
+    return SessionRead.model_validate(session)
+
+
+@router.post("/{session_id}/complete", response_model=SessionRead)
+def complete_session(
+    session_id: int,
+    db: DbSession,
+    now: Now,
+    current_user: InstructorUser,
+) -> SessionRead:
+    session = _get_owned_session(db, session_id, current_user)
+    _ensure_transition(session, SessionStatus.ACTIVE, SessionStatus.COMPLETED)
+    blocking_statuses = (
+        SlotStatus.WAITING.value,
+        SlotStatus.CHECKED_IN.value,
+        SlotStatus.IN_PROGRESS.value,
+    )
+    blocking_slots = db.scalars(
+        select(Slot).where(
+            Slot.session_id == session.id,
+            Slot.status.in_(blocking_statuses),
+        )
+    ).all()
+    if blocking_slots:
+        raise AppError(
+            409,
+            "session_completion_blocked",
+            "Evaluation Session cannot be completed while booked Slots are not "
+            "terminal or a viva is in progress.",
+            details={"blocking_slot_count": len(blocking_slots)},
+        )
+    session.status = SessionStatus.COMPLETED.value
+    session.updated_at = now
+    db.commit()
+    db.refresh(session)
+    return SessionRead.model_validate(session)
+
+
 @router.get("/{session_id}/rubric-criteria", response_model=RubricConfigResponse)
 def list_rubric_criteria(
     session_id: int,
