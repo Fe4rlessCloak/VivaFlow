@@ -250,6 +250,7 @@ def publish_session(
                     slot_number=slot_number,
                     queue_position=slot_number,
                     scheduled_start=scheduled_start,
+                    booked_floor_start=scheduled_start,
                     estimated_start=scheduled_start,
                     status=SlotStatus.OPEN.value,
                     requeue_count=0,

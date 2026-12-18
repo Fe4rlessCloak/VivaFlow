@@ -8,6 +8,7 @@ from app.models.user import Role, User
 from app.schemas.queue import (
     LaneQueueRead,
     QueueEventRead,
+    QueueOverrideRequest,
     StaffQueueSlotRead,
     StudentLiveSlotRead,
     StudentLiveViewRead,
@@ -180,6 +181,7 @@ def list_queue_events(
     session_id: int,
     lane_id: int,
     db: DbSession,
+    now: Now,
     current_user: StaffUser,
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
@@ -189,7 +191,77 @@ def list_queue_events(
         session_id=session_id,
         lane_id=lane_id,
         user=current_user,
+        now=now,
         limit=limit,
         offset=offset,
     )
     return [QueueEventRead.model_validate(event) for event in events]
+
+
+@router.post(
+    "/{session_id}/slots/{slot_id}/no-show",
+    response_model=SlotRead,
+)
+def override_no_show(
+    session_id: int,
+    slot_id: int,
+    payload: QueueOverrideRequest,
+    db: DbSession,
+    now: Now,
+    current_user: StaffUser,
+) -> SlotRead:
+    slot = queue_service.manual_mark_no_show(
+        db,
+        session_id=session_id,
+        slot_id=slot_id,
+        actor=current_user,
+        reason=payload.reason,
+        now=now,
+    )
+    return SlotRead.model_validate(slot)
+
+
+@router.post(
+    "/{session_id}/slots/{slot_id}/requeue",
+    response_model=SlotRead,
+)
+def override_requeue(
+    session_id: int,
+    slot_id: int,
+    payload: QueueOverrideRequest,
+    db: DbSession,
+    now: Now,
+    current_user: StaffUser,
+) -> SlotRead:
+    slot = queue_service.manual_requeue_slot(
+        db,
+        session_id=session_id,
+        slot_id=slot_id,
+        actor=current_user,
+        reason=payload.reason,
+        now=now,
+    )
+    return SlotRead.model_validate(slot)
+
+
+@router.post(
+    "/{session_id}/slots/{slot_id}/reinstate",
+    response_model=SlotRead,
+)
+def override_reinstate(
+    session_id: int,
+    slot_id: int,
+    payload: QueueOverrideRequest,
+    db: DbSession,
+    now: Now,
+    current_user: StaffUser,
+) -> SlotRead:
+    slot = queue_service.manual_reinstate_slot(
+        db,
+        session_id=session_id,
+        slot_id=slot_id,
+        actor=current_user,
+        reason=payload.reason,
+        now=now,
+    )
+    return SlotRead.model_validate(slot)

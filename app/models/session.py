@@ -300,6 +300,9 @@ class Slot(TimestampMixin, Base):
     scheduled_start: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
     )
+    booked_floor_start: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
     estimated_start: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )

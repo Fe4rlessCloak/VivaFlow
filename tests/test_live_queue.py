@@ -80,6 +80,7 @@ def _bootstrap_lane(
     start_minutes: int = 0,
     end_minutes: int = 60,
     slot_duration_mins: int = 15,
+    grace_minutes: int = 5,
     breaks: list[dict[str, Any]] | None = None,
     second_ta_suffix: str | None = None,
 ):
@@ -92,6 +93,7 @@ def _bootstrap_lane(
         start_time=_iso(_at(start_minutes)),
         end_time=_iso(_at(end_minutes)),
         slot_duration_mins=slot_duration_mins,
+        grace_minutes=grace_minutes,
         submission_deadline=_iso(_at(-60)),
     )
     response = client.post(
@@ -974,7 +976,7 @@ def _eta_map(queue_body: dict) -> dict[int, str | None]:
 def test_ripple_overrun_pushes_downstream_waiting_etas_and_recalculates(
     client, clock
 ) -> None:
-    env = _bootstrap_lane(client, clock)
+    env = _bootstrap_lane(client, clock, grace_minutes=60)
     _, student_a_headers = _register_student(client, "ripple-over-a")
     student_b, student_b_headers = _register_student(client, "ripple-over-b")
     _, student_c_headers = _register_student(client, "ripple-over-c")
