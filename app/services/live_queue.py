@@ -363,6 +363,19 @@ def _lane_break_view_state(
     return False, None, None, None
 
 
+def lane_break_view_state(
+    lane: Lane,
+    *,
+    slots: list[Slot],
+    session: EvaluationSession,
+    now: datetime,
+) -> tuple[bool, datetime | None, str | None, datetime | None]:
+    """Public read-only view of a Lane's active/pending live Break state."""
+    return _lane_break_view_state(
+        lane, slots=slots, session=session, now=now
+    )
+
+
 def lock_lane(db: Session, lane_id: int) -> None:
     db.execute(select(Lane.id).where(Lane.id == lane_id).with_for_update())
 

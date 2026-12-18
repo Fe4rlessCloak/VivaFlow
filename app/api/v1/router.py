@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 
 from app.api.v1 import (
+    analytics,
     auth,
     bookings,
     evaluations,
@@ -18,3 +19,4 @@ api_router.include_router(bookings.router)
 api_router.include_router(queue.router)
 api_router.include_router(evaluations.router)
 api_router.include_router(submission_imports.router)
+api_router.include_router(analytics.router)
