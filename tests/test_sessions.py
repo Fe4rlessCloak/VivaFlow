@@ -87,3 +87,370 @@ def test_session_endpoints_require_instructor_role(client, clock) -> None:
         "/api/v1/sessions", headers=ta_headers, json=session_payload()
     )
     assert_error_envelope(forbidden_create, 403, "forbidden")
+
+
+def _create_session(client, headers, **overrides) -> dict:
+    response = client.post(
+        "/api/v1/sessions", headers=headers, json=session_payload(**overrides)
+    )
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def _login_second_instructor(client, clock) -> dict[str, str]:
+    provision_user(
+        now=clock.now(),
+        role=Role.INSTRUCTOR,
+        full_name="Dr Imran Malik",
+        registration_number="STAFF-INS-T3-B",
+        email="imran.t3@vivaflow.dev",
+        password="other-instructor-pass",
+    )
+    token = login_token(client, "imran.t3@vivaflow.dev", "other-instructor-pass")
+    return auth_headers(token)
+
+
+def test_owning_instructor_can_list_read_update_and_delete_draft_session(
+    client, clock, instructor_headers
+) -> None:
+    created = _create_session(
+        client,
+        instructor_headers,
+        submission_deadline="2026-01-19T23:59:00Z",
+        penalty_tiers=[{"min_late_minutes": 1, "penalty_percent": 10}],
+    )
+
+    listed = client.get("/api/v1/sessions", headers=instructor_headers)
+    assert listed.status_code == 200
+    assert [item["id"] for item in listed.json()] == [created["id"]]
+
+    read = client.get(f"/api/v1/sessions/{created['id']}", headers=instructor_headers)
+    assert read.status_code == 200
+    assert read.json()["title"] == "Lab 1 Viva"
+
+    updated = client.patch(
+        f"/api/v1/sessions/{created['id']}",
+        headers=instructor_headers,
+        json={
+            "title": "  Lab 1 Viva Updated  ",
+            "course_code": "CSC337",
+            "start_time": "2026-01-21T10:00:00+05:00",
+            "end_time": "2026-01-21T14:00:00+05:00",
+            "slot_duration_mins": 20,
+            "grace_minutes": 7,
+            "requeue_window": 4,
+            "submission_deadline": None,
+            "penalty_tiers": [
+                {"min_late_minutes": 5, "penalty_percent": 15.5},
+                {"min_late_minutes": 60, "penalty_percent": 100},
+            ],
+            "timezone": "UTC",
+        },
+    )
+    assert updated.status_code == 200, updated.text
+    body = updated.json()
+    assert body["title"] == "Lab 1 Viva Updated"
+    assert body["course_code"] == "CSC337"
+    assert body["start_time"] == "2026-01-21T05:00:00Z"
+    assert body["end_time"] == "2026-01-21T09:00:00Z"
+    assert body["slot_duration_mins"] == 20
+    assert body["grace_minutes"] == 7
+    assert body["requeue_window"] == 4
+    assert body["submission_deadline"] is None
+    assert body["penalty_tiers"] == [
+        {"min_late_minutes": 5, "penalty_percent": 15.5},
+        {"min_late_minutes": 60, "penalty_percent": 100.0},
+    ]
+    assert body["timezone"] == "UTC"
+
+    deleted = client.delete(
+        f"/api/v1/sessions/{created['id']}", headers=instructor_headers
+    )
+    assert deleted.status_code == 204
+    gone = client.get(f"/api/v1/sessions/{created['id']}", headers=instructor_headers)
+    assert_error_envelope(gone, 404, "session_not_found")
+
+
+def test_other_instructor_cannot_see_or_change_unowned_session(
+    client, clock, instructor_headers
+) -> None:
+    created = _create_session(client, instructor_headers)
+    other_headers = _login_second_instructor(client, clock)
+
+    listed = client.get("/api/v1/sessions", headers=other_headers)
+    assert listed.status_code == 200
+    assert listed.json() == []
+
+    read = client.get(f"/api/v1/sessions/{created['id']}", headers=other_headers)
+    assert_error_envelope(read, 404, "session_not_found")
+
+    patched = client.patch(
+        f"/api/v1/sessions/{created['id']}",
+        headers=other_headers,
+        json={"title": "Hijacked"},
+    )
+    assert_error_envelope(patched, 404, "session_not_found")
+
+    deleted = client.delete(
+        f"/api/v1/sessions/{created['id']}", headers=other_headers
+    )
+    assert_error_envelope(deleted, 404, "session_not_found")
+
+    still_there = client.get(
+        f"/api/v1/sessions/{created['id']}", headers=instructor_headers
+    )
+    assert still_there.status_code == 200
+    assert still_there.json()["title"] == "Lab 1 Viva"
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"start_time": "2026-01-20T12:00:00Z", "end_time": "2026-01-20T09:00:00Z"},
+        {"start_time": "2026-01-20T12:00:00Z", "end_time": "2026-01-20T12:00:00Z"},
+        {"start_time": "2026-01-20T09:00:00"},
+        {"timezone": "Mars/Olympus_Mons"},
+        {"slot_duration_mins": 0},
+        {"grace_minutes": -1},
+        {"requeue_window": -1},
+        {
+            "penalty_tiers": [
+                {"min_late_minutes": 10, "penalty_percent": 10},
+                {"min_late_minutes": 5, "penalty_percent": 20},
+            ]
+        },
+        {
+            "penalty_tiers": [
+                {"min_late_minutes": 10, "penalty_percent": 10},
+                {"min_late_minutes": 10, "penalty_percent": 20},
+            ]
+        },
+        {"penalty_tiers": [{"min_late_minutes": 1, "penalty_percent": 101}]},
+        {"penalty_tiers": [{"min_late_minutes": 1, "penalty_percent": -1}]},
+        {"penalty_tiers": [{"min_late_minutes": -1, "penalty_percent": 10}]},
+        {"title": "   "},
+        {"unexpected_field": True},
+    ],
+)
+def test_session_create_validation_rejects_invalid_configuration(
+    client, instructor_headers, overrides
+) -> None:
+    response = client.post(
+        "/api/v1/sessions",
+        headers=instructor_headers,
+        json=session_payload(**overrides),
+    )
+    assert_error_envelope(response, 422, "validation_error")
+
+
+def test_session_update_validation_rejects_invalid_configuration(
+    client, instructor_headers
+) -> None:
+    created = _create_session(client, instructor_headers)
+
+    bad_window = client.patch(
+        f"/api/v1/sessions/{created['id']}",
+        headers=instructor_headers,
+        json={"start_time": "2026-01-20T13:00:00Z"},
+    )
+    assert_error_envelope(bad_window, 422, "validation_error")
+
+    bad_tiers = client.patch(
+        f"/api/v1/sessions/{created['id']}",
+        headers=instructor_headers,
+        json={
+            "penalty_tiers": [
+                {"min_late_minutes": 60, "penalty_percent": 10},
+                {"min_late_minutes": 30, "penalty_percent": 20},
+            ]
+        },
+    )
+    assert_error_envelope(bad_tiers, 422, "validation_error")
+
+    status_edit = client.patch(
+        f"/api/v1/sessions/{created['id']}",
+        headers=instructor_headers,
+        json={"status": "open"},
+    )
+    assert_error_envelope(status_edit, 422, "validation_error")
+
+    null_title = client.patch(
+        f"/api/v1/sessions/{created['id']}",
+        headers=instructor_headers,
+        json={"title": None},
+    )
+    assert_error_envelope(null_title, 422, "validation_error")
+
+
+def _add_criterion(client, headers, session_id, **payload) -> dict:
+    body = {
+        "title": "Viva",
+        "max_score": 10,
+        "weight_percent": 60,
+        **payload,
+    }
+    response = client.post(
+        f"/api/v1/sessions/{session_id}/rubric-criteria",
+        headers=headers,
+        json=body,
+    )
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def test_rubric_criteria_can_be_added_edited_reordered_and_removed_in_draft(
+    client, instructor_headers
+) -> None:
+    session = _create_session(client, instructor_headers)
+    session_id = session["id"]
+
+    code = _add_criterion(
+        client,
+        instructor_headers,
+        session_id,
+        title="Code Quality",
+        max_score=10,
+        weight_percent=40,
+    )
+    viva = _add_criterion(
+        client,
+        instructor_headers,
+        session_id,
+        title="Viva Answers",
+        max_score=20,
+        weight_percent=60,
+    )
+    assert code["display_order"] == 1
+    assert code["weight_percent"] == 40.0
+    assert code["max_score"] == 10.0
+    assert viva["display_order"] == 2
+
+    config = client.get(
+        f"/api/v1/sessions/{session_id}/rubric-criteria",
+        headers=instructor_headers,
+    )
+    assert config.status_code == 200
+    assert config.json()["weight_total"] == 100.0
+    assert [c["title"] for c in config.json()["rubric_criteria"]] == [
+        "Code Quality",
+        "Viva Answers",
+    ]
+
+    detail = client.get(f"/api/v1/sessions/{session_id}", headers=instructor_headers)
+    assert detail.json()["rubric_weight_total"] == 100.0
+    assert [c["display_order"] for c in detail.json()["rubric_criteria"]] == [1, 2]
+
+    edited = client.patch(
+        f"/api/v1/sessions/{session_id}/rubric-criteria/{code['id']}",
+        headers=instructor_headers,
+        json={"title": "Implementation", "max_score": 12, "weight_percent": 35},
+    )
+    assert edited.status_code == 200
+    assert edited.json()["title"] == "Implementation"
+    assert edited.json()["max_score"] == 12.0
+    assert edited.json()["weight_percent"] == 35.0
+
+    detail = client.get(f"/api/v1/sessions/{session_id}", headers=instructor_headers)
+    assert detail.json()["rubric_weight_total"] == 95.0
+
+    third = _add_criterion(
+        client, instructor_headers, session_id, title="Design", weight_percent=5
+    )
+    reordered = client.put(
+        f"/api/v1/sessions/{session_id}/rubric-criteria/reorder",
+        headers=instructor_headers,
+        json={"criterion_ids": [third["id"], code["id"], viva["id"]]},
+    )
+    assert reordered.status_code == 200
+    assert reordered.json()["weight_total"] == 100.0
+    assert [
+        (c["id"], c["display_order"]) for c in reordered.json()["rubric_criteria"]
+    ] == [(third["id"], 1), (code["id"], 2), (viva["id"], 3)]
+
+    bad_reorder = client.put(
+        f"/api/v1/sessions/{session_id}/rubric-criteria/reorder",
+        headers=instructor_headers,
+        json={"criterion_ids": [third["id"], code["id"]]},
+    )
+    assert_error_envelope(bad_reorder, 422, "validation_error")
+
+    duplicate_reorder = client.put(
+        f"/api/v1/sessions/{session_id}/rubric-criteria/reorder",
+        headers=instructor_headers,
+        json={"criterion_ids": [third["id"], third["id"], code["id"]]},
+    )
+    assert_error_envelope(duplicate_reorder, 422, "validation_error")
+
+    removed = client.delete(
+        f"/api/v1/sessions/{session_id}/rubric-criteria/{code['id']}",
+        headers=instructor_headers,
+    )
+    assert removed.status_code == 204
+    detail = client.get(f"/api/v1/sessions/{session_id}", headers=instructor_headers)
+    assert detail.json()["rubric_weight_total"] == 65.0
+    assert [
+        (c["id"], c["display_order"]) for c in detail.json()["rubric_criteria"]
+    ] == [(third["id"], 1), (viva["id"], 2)]
+
+    missing = client.patch(
+        f"/api/v1/sessions/{session_id}/rubric-criteria/9999",
+        headers=instructor_headers,
+        json={"title": "Nope"},
+    )
+    assert_error_envelope(missing, 404, "rubric_criterion_not_found")
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"title": "Bad", "max_score": 10, "weight_percent": 0},
+        {"title": "Bad", "max_score": 10, "weight_percent": 100.01},
+        {"title": "Bad", "max_score": 0, "weight_percent": 10},
+        {"title": "   ", "max_score": 10, "weight_percent": 10},
+    ],
+)
+def test_rubric_criterion_validation_rejects_invalid_weights_and_scores(
+    client, instructor_headers, payload
+) -> None:
+    session = _create_session(client, instructor_headers)
+    response = client.post(
+        f"/api/v1/sessions/{session['id']}/rubric-criteria",
+        headers=instructor_headers,
+        json=payload,
+    )
+    assert_error_envelope(response, 422, "validation_error")
+
+
+def test_rubric_criterion_display_order_conflict_and_ownership(
+    client, clock, instructor_headers
+) -> None:
+    session = _create_session(client, instructor_headers)
+    session_id = session["id"]
+    first = _add_criterion(
+        client, instructor_headers, session_id, title="First", display_order=1
+    )
+    conflict = client.post(
+        f"/api/v1/sessions/{session_id}/rubric-criteria",
+        headers=instructor_headers,
+        json={
+            "title": "Second",
+            "max_score": 10,
+            "weight_percent": 10,
+            "display_order": 1,
+        },
+    )
+    assert_error_envelope(conflict, 409, "display_order_conflict")
+
+    other_headers = _login_second_instructor(client, clock)
+    forbidden = client.post(
+        f"/api/v1/sessions/{session_id}/rubric-criteria",
+        headers=other_headers,
+        json={"title": "Hijack", "max_score": 10, "weight_percent": 10},
+    )
+    assert_error_envelope(forbidden, 404, "session_not_found")
+    forbidden_update = client.patch(
+        f"/api/v1/sessions/{session_id}/rubric-criteria/{first['id']}",
+        headers=other_headers,
+        json={"title": "Hijack"},
+    )
+    assert_error_envelope(forbidden_update, 404, "session_not_found")
