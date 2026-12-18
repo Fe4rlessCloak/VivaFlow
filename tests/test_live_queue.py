@@ -18,6 +18,7 @@ from tests.helpers import (
 )
 
 T0 = datetime(2026, 1, 20, 9, 0, tzinfo=timezone.utc)
+_RUBRIC_CRITERION_IDS: dict[int, int] = {}
 
 
 def _at(minutes: int) -> datetime:
@@ -106,6 +107,7 @@ def _bootstrap_lane(
         json={"title": "Viva", "max_score": 10, "weight_percent": 100},
     )
     assert response.status_code == 201, response.text
+    _RUBRIC_CRITERION_IDS[session["id"]] = response.json()["id"]
 
     response = client.post(
         f"/api/v1/sessions/{session['id']}/lanes",
@@ -739,9 +741,18 @@ def _complete(
     slot_id: int,
     headers: dict[str, str],
 ):
+    kwargs: dict[str, Any] = {"headers": headers}
+    criterion_id = _RUBRIC_CRITERION_IDS.get(session_id)
+    if criterion_id is not None:
+        kwargs["json"] = {
+            "criterion_scores": [
+                {"criterion_id": criterion_id, "awarded_score": 10}
+            ],
+            "feedback_notes": "Queue test evaluation",
+        }
     return client.post(
         f"/api/v1/sessions/{session_id}/slots/{slot_id}/complete",
-        headers=headers,
+        **kwargs,
     )
 
 

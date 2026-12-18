@@ -902,6 +902,342 @@ def test_weighted_score_rounds_half_up_to_two_decimals(client, clock) -> None:
     assert student_read.json()["final_score"] == 3.13
 
 
+def test_draft_scoring_permissions_lifecycle_and_finalization_lock(
+    client, clock
+) -> None:
+    env = _bootstrap(client, clock, second_ta_suffix="two")
+    assert env["second_ta"] is not None
+    code_id = _criterion_id(env, "Code")
+    viva_id = _criterion_id(env, "Viva")
+    student, student_headers = _register_student(client, "perm-a")
+    second_student, second_student_headers = _register_student(
+        client, "perm-b"
+    )
+    first_slot_id = env["slots"][0]["id"]
+    second_slot_id = env["slots"][1]["id"]
+    _book(client, env["session_id"], first_slot_id, student_headers)
+    _book(client, env["session_id"], second_slot_id, second_student_headers)
+    draft_url = (
+        f"/api/v1/sessions/{env['session_id']}/slots/{first_slot_id}/evaluation"
+    )
+
+    open_attempt = _save_draft(
+        client,
+        env["session_id"],
+        first_slot_id,
+        env["ta_headers"],
+        {
+            "criterion_scores": [
+                {"criterion_id": code_id, "awarded_score": 5}
+            ]
+        },
+    )
+    assert_error_envelope(open_attempt, 409, "session_not_active")
+
+    _activate(client, env, clock)
+    clock.current = _at(1)
+    waiting_attempt = _save_draft(
+        client,
+        env["session_id"],
+        first_slot_id,
+        env["ta_headers"],
+        {
+            "criterion_scores": [
+                {"criterion_id": code_id, "awarded_score": 5}
+            ]
+        },
+    )
+    assert_error_envelope(waiting_attempt, 409, "slot_not_in_progress")
+
+    assert (
+        _check_in(client, env["session_id"], first_slot_id, student_headers)
+        .status_code
+        == 200
+    )
+    clock.current = _at(2)
+    assert (
+        _start(client, env["session_id"], first_slot_id, env["ta_headers"])
+        .status_code
+        == 200
+    )
+
+    unassigned_ta_id, unassigned_ta_headers = _provision_ta(
+        client, clock, "three"
+    )
+    assert unassigned_ta_id != env["ta_id"]
+    other_instructor_id, other_instructor_headers = _provision_instructor(
+        client,
+        clock,
+        email="other.instructor.q10@vivaflow.dev",
+        registration_number="STAFF-INS-Q10-OTHER",
+        full_name="Dr Imran Malik",
+        password="other-instructor-pass",
+    )
+    assert other_instructor_id != env["instructor_id"]
+
+    valid_payload = {
+        "criterion_scores": [
+            {"criterion_id": code_id, "awarded_score": 7},
+            {"criterion_id": viva_id, "awarded_score": 5},
+        ],
+        "feedback_notes": "TA draft",
+    }
+    unauth = client.put(draft_url, json=valid_payload)
+    assert_error_envelope(unauth, 401, "not_authenticated")
+    for blocked_headers, status_code, code in (
+        (student_headers, 403, "forbidden"),
+        (env["second_ta"]["headers"], 404, "lane_not_found"),
+        (unassigned_ta_headers, 404, "session_not_found"),
+        (other_instructor_headers, 404, "session_not_found"),
+    ):
+        response = client.put(
+            draft_url, headers=blocked_headers, json=valid_payload
+        )
+        assert_error_envelope(response, status_code, code)
+
+    missing_session = client.put(
+        f"/api/v1/sessions/999999/slots/{first_slot_id}/evaluation",
+        headers=env["ta_headers"],
+        json=valid_payload,
+    )
+    assert_error_envelope(missing_session, 404, "session_not_found")
+    missing_slot = client.put(
+        f"/api/v1/sessions/{env['session_id']}/slots/999999/evaluation",
+        headers=env["ta_headers"],
+        json=valid_payload,
+    )
+    assert_error_envelope(missing_slot, 404, "slot_not_found")
+
+    ta_draft = _save_draft(
+        client,
+        env["session_id"],
+        first_slot_id,
+        env["ta_headers"],
+        valid_payload,
+    )
+    assert ta_draft.status_code == 200, ta_draft.text
+    draft_body = ta_draft.json()
+    assert draft_body["evaluator_id"] == env["ta_id"]
+    assert draft_body["feedback_notes"] == "TA draft"
+    evaluation_id = draft_body["id"]
+
+    owner_edit = _save_draft(
+        client,
+        env["session_id"],
+        first_slot_id,
+        env["instructor_headers"],
+        {
+            "criterion_scores": [
+                {"criterion_id": code_id, "awarded_score": 8}
+            ],
+            "feedback_notes": "Instructor edit",
+        },
+    )
+    assert owner_edit.status_code == 200, owner_edit.text
+    edited = owner_edit.json()
+    assert edited["id"] == evaluation_id
+    assert edited["evaluator_id"] == env["ta_id"]
+    assert edited["feedback_notes"] == "Instructor edit"
+    assert {
+        score["criterion_id"]: score["awarded_score"]
+        for score in edited["criterion_scores"]
+    } == {code_id: 8.0, viva_id: 5.0}
+
+    for headers in (env["ta_headers"], env["instructor_headers"]):
+        fetched = _get_staff_evaluation(
+            client, env["session_id"], first_slot_id, headers
+        )
+        assert fetched.status_code == 200, fetched.text
+        assert fetched.json() == edited
+    for blocked_headers, status_code, code in (
+        (student_headers, 403, "forbidden"),
+        (env["second_ta"]["headers"], 404, "lane_not_found"),
+        (unassigned_ta_headers, 404, "session_not_found"),
+        (other_instructor_headers, 404, "session_not_found"),
+    ):
+        response = _get_staff_evaluation(
+            client, env["session_id"], first_slot_id, blocked_headers
+        )
+        assert_error_envelope(response, status_code, code)
+    assert_error_envelope(
+        _get_staff_evaluation(
+            client, env["session_id"], first_slot_id, {}
+        ),
+        401,
+        "not_authenticated",
+    )
+
+    clock.current = _at(20)
+    completed = _complete(
+        client,
+        env["session_id"],
+        first_slot_id,
+        env["instructor_headers"],
+    )
+    assert completed.status_code == 200, completed.text
+    finalized = _get_staff_evaluation(
+        client, env["session_id"], first_slot_id, env["ta_headers"]
+    )
+    assert finalized.status_code == 200, finalized.text
+    finalized_body = finalized.json()
+    assert finalized_body["id"] == evaluation_id
+    assert finalized_body["evaluator_id"] == env["instructor_id"]
+    assert finalized_body["finalized"] is True
+    assert finalized_body["raw_weighted_score"] == 62.0
+    assert finalized_body["final_score"] == 62.0
+    assert finalized_body["feedback_notes"] == "Instructor edit"
+
+    for headers in (env["ta_headers"], env["instructor_headers"]):
+        locked = _save_draft(
+            client,
+            env["session_id"],
+            first_slot_id,
+            headers,
+            {"feedback_notes": "Should not change"},
+        )
+        assert_error_envelope(locked, 409, "evaluation_already_finalized")
+    after_lock = _get_staff_evaluation(
+        client, env["session_id"], first_slot_id, env["ta_headers"]
+    )
+    assert after_lock.json() == finalized_body
+    assert second_student["id"] != student["id"]
+
+
+def test_student_evaluation_privacy_hides_drafts_peers_and_feedback(
+    client, clock
+) -> None:
+    env = _bootstrap(client, clock)
+    code_id = _criterion_id(env, "Code")
+    viva_id = _criterion_id(env, "Viva")
+    student, student_headers = _register_student(client, "privacy-a")
+    peer, peer_headers = _register_student(client, "privacy-b")
+    outsider, outsider_headers = _register_student(client, "privacy-none")
+    first_slot_id = env["slots"][0]["id"]
+    second_slot_id = env["slots"][1]["id"]
+    _book(client, env["session_id"], first_slot_id, student_headers)
+    _book(client, env["session_id"], second_slot_id, peer_headers)
+    _activate(client, env, clock)
+    clock.current = _at(1)
+    assert (
+        _check_in(client, env["session_id"], first_slot_id, student_headers)
+        .status_code
+        == 200
+    )
+    clock.current = _at(2)
+    assert (
+        _start(client, env["session_id"], first_slot_id, env["ta_headers"])
+        .status_code
+        == 200
+    )
+
+    saved = _save_draft(
+        client,
+        env["session_id"],
+        first_slot_id,
+        env["ta_headers"],
+        {
+            "criterion_scores": [
+                {"criterion_id": code_id, "awarded_score": 9}
+            ],
+            "feedback_notes": "SECRET DRAFT FEEDBACK",
+        },
+    )
+    assert saved.status_code == 200, saved.text
+
+    draft_read = _get_student_evaluation(
+        client, env["session_id"], student_headers
+    )
+    assert_error_envelope(draft_read, 404, "evaluation_not_found")
+    assert "SECRET DRAFT FEEDBACK" not in draft_read.text
+
+    live = client.get(
+        f"/api/v1/sessions/{env['session_id']}/me/live",
+        headers=student_headers,
+    )
+    assert live.status_code == 200, live.text
+    for forbidden in (
+        "SECRET DRAFT FEEDBACK",
+        "feedback_notes",
+        "awarded_score",
+        "raw_weighted_score",
+    ):
+        assert forbidden not in live.text
+
+    peer_read = _get_student_evaluation(
+        client, env["session_id"], peer_headers
+    )
+    assert_error_envelope(peer_read, 404, "evaluation_not_found")
+    assert "SECRET DRAFT FEEDBACK" not in peer_read.text
+
+    outsider_read = _get_student_evaluation(
+        client, env["session_id"], outsider_headers
+    )
+    assert_error_envelope(outsider_read, 404, "booking_not_found")
+    missing_session = _get_student_evaluation(
+        client, 999999, student_headers
+    )
+    assert_error_envelope(missing_session, 404, "session_not_found")
+    unauth = _get_student_evaluation(client, env["session_id"], {})
+    assert_error_envelope(unauth, 401, "not_authenticated")
+    for headers in (env["ta_headers"], env["instructor_headers"]):
+        staff_attempt = _get_student_evaluation(
+            client, env["session_id"], headers
+        )
+        assert_error_envelope(staff_attempt, 403, "forbidden")
+    student_staff_attempt = _get_staff_evaluation(
+        client, env["session_id"], first_slot_id, student_headers
+    )
+    assert_error_envelope(student_staff_attempt, 403, "forbidden")
+
+    clock.current = _at(16)
+    completed = _complete(
+        client,
+        env["session_id"],
+        first_slot_id,
+        env["ta_headers"],
+        {
+            "criterion_scores": [
+                {"criterion_id": code_id, "awarded_score": 8},
+                {"criterion_id": viva_id, "awarded_score": 5},
+            ],
+            "feedback_notes": "SECRET FINAL FEEDBACK",
+        },
+    )
+    assert completed.status_code == 200, completed.text
+
+    own_read = _get_student_evaluation(
+        client, env["session_id"], student_headers
+    )
+    assert own_read.status_code == 200, own_read.text
+    assert "SECRET FINAL FEEDBACK" not in own_read.text
+    assert "feedback_notes" not in own_read.text
+    assert "evaluator_id" not in own_read.text
+    body = own_read.json()
+    assert body["raw_weighted_score"] == 62.0
+    assert body["final_score"] == 62.0
+    assert [score["awarded_score"] for score in body["criterion_scores"]] == [
+        8.0,
+        5.0,
+    ]
+    assert "SECRET FINAL FEEDBACK" not in live.text
+
+    peer_after = _get_student_evaluation(
+        client, env["session_id"], peer_headers
+    )
+    assert_error_envelope(peer_after, 404, "evaluation_not_found")
+    assert peer["id"] != student["id"]
+    assert outsider["id"] not in {student["id"], peer["id"]}
+
+    live_after = client.get(
+        f"/api/v1/sessions/{env['session_id']}/me/live",
+        headers=student_headers,
+    )
+    assert live_after.status_code == 200, live_after.text
+    assert "SECRET FINAL FEEDBACK" not in live_after.text
+    assert "raw_weighted_score" not in live_after.text
+    assert "final_score" not in live_after.text
+
+
 def test_draft_scores_and_feedback_can_be_saved_and_updated_before_finalization(
     client, clock
 ) -> None:

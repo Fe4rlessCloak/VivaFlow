@@ -220,13 +220,6 @@ def save_draft(
     target = _lock_slot(db, slot.id)
     if target is None:
         raise slot_not_found()
-    if target.status != SlotStatus.IN_PROGRESS.value:
-        raise slot_not_in_progress()
-
-    criteria = _load_criteria(db, session.id)
-    criteria_by_id = {criterion.id: criterion for criterion in criteria}
-    validated = _validate_score_entries(criteria_by_id, criterion_scores or [])
-
     evaluation = db.scalar(
         select(Evaluation)
         .where(Evaluation.slot_id == target.id)
@@ -234,6 +227,12 @@ def save_draft(
     )
     if evaluation is not None and evaluation.finalized_at is not None:
         raise evaluation_already_finalized()
+    if target.status != SlotStatus.IN_PROGRESS.value:
+        raise slot_not_in_progress()
+
+    criteria = _load_criteria(db, session.id)
+    criteria_by_id = {criterion.id: criterion for criterion in criteria}
+    validated = _validate_score_entries(criteria_by_id, criterion_scores or [])
 
     if evaluation is None:
         evaluation = Evaluation(
