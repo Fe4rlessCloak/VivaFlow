@@ -306,6 +306,7 @@ def create_submission_import(
     csv_text: str,
     original_filename: str | None,
     now: datetime,
+    commit: bool = True,
 ) -> SubmissionImport:
     session = _get_authorized_session(db, session_id, actor)
     if session.status not in (
@@ -339,6 +340,9 @@ def create_submission_import(
                 lane_id=draft.lane_id,
             )
         )
+    if not commit:
+        db.flush()
+        return record
     db.commit()
     loaded = db.scalar(
         select(SubmissionImport)
