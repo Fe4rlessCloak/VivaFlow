@@ -14,7 +14,7 @@ from tests.helpers import (
 
 T0 = datetime(2026, 1, 20, 9, 0, tzinfo=timezone.utc)
 
-ANALYTICS_HEADER = [
+GRADE_EXPORT_HEADER = [
     "registration_number",
     "full_name",
     "email",
@@ -1062,5 +1062,136 @@ def test_ta_consistency_view_math_and_strict_15pp_threshold(client, clock) -> No
                     "flagged": False,
                 },
             ],
+        },
+    ]
+
+
+def test_csv_grade_export_headers_rows_escaping_and_no_show_blanks(
+    client, clock
+) -> None:
+    env = _build_completed_session(client, clock)
+
+    response = client.get(
+        f"/api/v1/sessions/{env['session_id']}/grades/export",
+        headers=env["instructor_headers"],
+    )
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("text/csv")
+    assert "charset=utf-8" in response.headers["content-type"].lower()
+    disposition = response.headers["content-disposition"]
+    assert disposition.startswith("attachment")
+    assert f'filename="session-{env["session_id"]}-grades.csv"' in disposition
+    assert '"Khan, ""Ayesha"""' in response.text
+
+    rows = list(csv.reader(io.StringIO(response.text)))
+    assert rows[0] == GRADE_EXPORT_HEADER
+
+    def record(values: list[str]) -> dict[str, str]:
+        return dict(zip(GRADE_EXPORT_HEADER, values))
+
+    records = [record(row) for row in rows[1:]]
+    assert len(records) == 5
+    assert [item["registration_number"] for item in records] == [
+        "FA23-BCS-Q13-A1",
+        "FA23-BCS-Q13-A2",
+        "FA23-BCS-Q13-A3",
+        "FA23-BCS-Q13-B1",
+        "FA23-BCS-Q13-B2",
+    ]
+    assert records == [
+        {
+            "registration_number": "FA23-BCS-Q13-A1",
+            "full_name": "Ayesha Khan",
+            "email": "student.a1.q13@vivaflow.dev",
+            "lane": "1",
+            "ta": "TA One",
+            "slot_number": "1",
+            "scheduled_start": _iso(_at(0)),
+            "check_in_time": _iso(_at(1)),
+            "actual_start": _iso(_at(2)),
+            "actual_end": _iso(_at(20)),
+            "slot_status": "completed",
+            "raw_weighted_score": "62.00",
+            "penalty_percent": "10.00",
+            "penalty_applied": "true",
+            "final_score": "55.80",
+            "finalized_at": _iso(_at(20)),
+            "submission_time": "2026-01-20T09:15:00Z",
+        },
+        {
+            "registration_number": "FA23-BCS-Q13-A2",
+            "full_name": 'Khan, "Ayesha"',
+            "email": "student.a2.q13@vivaflow.dev",
+            "lane": "1",
+            "ta": "TA One",
+            "slot_number": "2",
+            "scheduled_start": _iso(_at(15)),
+            "check_in_time": _iso(_at(16)),
+            "actual_start": _iso(_at(21)),
+            "actual_end": _iso(_at(31)),
+            "slot_status": "completed",
+            "raw_weighted_score": "72.00",
+            "penalty_percent": "0.00",
+            "penalty_applied": "false",
+            "final_score": "72.00",
+            "finalized_at": _iso(_at(31)),
+            "submission_time": "2026-01-20T08:50:00Z",
+        },
+        {
+            "registration_number": "FA23-BCS-Q13-A3",
+            "full_name": "Student a3",
+            "email": "student.a3.q13@vivaflow.dev",
+            "lane": "1",
+            "ta": "TA One",
+            "slot_number": "3",
+            "scheduled_start": _iso(_at(30)),
+            "check_in_time": _iso(_at(30)),
+            "actual_start": _iso(_at(32)),
+            "actual_end": _iso(_at(44)),
+            "slot_status": "completed",
+            "raw_weighted_score": "100.00",
+            "penalty_percent": "20.00",
+            "penalty_applied": "true",
+            "final_score": "80.00",
+            "finalized_at": _iso(_at(44)),
+            "submission_time": "2026-01-20T09:31:00Z",
+        },
+        {
+            "registration_number": "FA23-BCS-Q13-B1",
+            "full_name": "Student b1",
+            "email": "student.b1.q13@vivaflow.dev",
+            "lane": "2",
+            "ta": "TA Two",
+            "slot_number": "1",
+            "scheduled_start": _iso(_at(0)),
+            "check_in_time": _iso(_at(1)),
+            "actual_start": _iso(_at(3)),
+            "actual_end": _iso(_at(18)),
+            "slot_status": "completed",
+            "raw_weighted_score": "58.00",
+            "penalty_percent": "0.00",
+            "penalty_applied": "false",
+            "final_score": "58.00",
+            "finalized_at": _iso(_at(18)),
+            "submission_time": "2026-01-20T09:00:00Z",
+        },
+        {
+            "registration_number": "FA23-BCS-Q13-B2",
+            "full_name": "Student b2",
+            "email": "student.b2.q13@vivaflow.dev",
+            "lane": "2",
+            "ta": "TA Two",
+            "slot_number": "2",
+            "scheduled_start": _iso(_at(15)),
+            "check_in_time": "",
+            "actual_start": "",
+            "actual_end": "",
+            "slot_status": "no_show",
+            "raw_weighted_score": "",
+            "penalty_percent": "",
+            "penalty_applied": "",
+            "final_score": "",
+            "finalized_at": "",
+            "submission_time": "2026-01-20T09:20:00Z",
         },
     ]

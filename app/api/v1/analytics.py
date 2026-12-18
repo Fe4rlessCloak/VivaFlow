@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
 
 from app.api.deps import DbSession, Now, require_roles
 from app.models.user import Role, User
@@ -43,4 +43,26 @@ def read_ta_consistency_view(
         db,
         session_id=session_id,
         user=current_user,
+    )
+
+
+@router.get("/{session_id}/grades/export")
+def export_session_grades(
+    session_id: int,
+    db: DbSession,
+    current_user: InstructorUser,
+) -> Response:
+    export = analytics_service.build_grade_export(
+        db,
+        session_id=session_id,
+        user=current_user,
+    )
+    return Response(
+        content=export.content,
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": (
+                f'attachment; filename="{export.filename}"'
+            )
+        },
     )

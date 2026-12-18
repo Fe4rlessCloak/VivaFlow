@@ -666,3 +666,97 @@ def get_ta_consistency_view(
         overall_by_ta=overall_by_ta,
         criteria=criteria_consistency,
     )
+
+
+@dataclass(frozen=True)
+class GradeExport:
+    filename: str
+    content: str
+
+
+def _iso_utc(value: datetime | None) -> str:
+    if value is None:
+        return ""
+    return (
+        value.astimezone(timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+def _format_score(value: Decimal | None) -> str:
+    if value is None:
+        return ""
+    quantized = value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return format(quantized, "f")
+
+
+def build_grade_export(
+    db: Session,
+    *,
+    session_id: int,
+    user: User,
+) -> GradeExport:
+    if Role(user.role) != Role.INSTRUCTOR:
+        raise AppError(403, "forbidden", "Instructor access is required.")
+    session = _get_owned_session(db, session_id, user)
+    if session.status not in ANALYTICS_STATUSES:
+        raise export_not_available(session)
+
+    student_user = aliased(User)
+    ta_user = aliased(User)
+    statement = (
+        select(Slot, Lane, student_user, ta_user, Evaluation)
+        .join(Lane, Slot.lane_id == Lane.id)
+        .join(student_user, Slot.student_id == student_user.id)
+        .join(ta_user, Lane.ta_id == ta_user.id)
+        .outerjoin(Evaluation, Evaluation.slot_id == Slot.id)
+        .where(
+            Slot.session_id == session.id,
+            Slot.student_id.is_not(None),
+        )
+        .order_by(
+            Lane.lane_order,
+            Lane.id,
+            Slot.slot_number,
+            Slot.id,
+        )
+    )
+    rows = db.execute(statement).all()
+
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(GRADE_EXPORT_HEADER)
+    for slot, lane, student, ta, evaluation in rows:
+        finalized = (
+            evaluation is not None and evaluation.finalized_at is not None
+        )
+        writer.writerow(
+            [
+                student.registration_number,
+                student.full_name,
+                student.email,
+                str(lane.lane_order),
+                ta.full_name,
+                str(slot.slot_number),
+                _iso_utc(slot.scheduled_start),
+                _iso_utc(slot.check_in_time),
+                _iso_utc(slot.actual_start),
+                _iso_utc(slot.actual_end),
+                slot.status,
+                _format_score(evaluation.raw_weighted_score) if finalized else "",
+                _format_score(evaluation.penalty_percent) if finalized else "",
+                (
+                    ("true" if evaluation.penalty_applied else "false")
+                    if finalized
+                    else ""
+                ),
+                _format_score(evaluation.final_score) if finalized else "",
+                _iso_utc(evaluation.finalized_at) if finalized else "",
+                _iso_utc(slot.submission_time),
+            ]
+        )
+    return GradeExport(
+        filename=f"session-{session.id}-grades.csv",
+        content=buffer.getvalue(),
+    )
