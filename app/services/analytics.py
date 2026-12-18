@@ -513,3 +513,156 @@ def get_session_analytics(
     if session.status not in ANALYTICS_STATUSES:
         raise analytics_not_available(session)
     return _build_analytics(db, session, now=now)
+
+
+def _consistency_deviation(
+    lane_average: Fraction | None,
+    session_mean: Fraction | None,
+) -> tuple[float | None, bool]:
+    if lane_average is None or session_mean is None:
+        return None, False
+    raw_deviation = lane_average - session_mean
+    flagged = abs(raw_deviation) > Fraction(
+        CONSISTENCY_THRESHOLD_PERCENTAGE_POINTS
+    )
+    return float(_round_fraction(raw_deviation)), flagged
+
+
+def get_ta_consistency_view(
+    db: Session,
+    *,
+    session_id: int,
+    user: User,
+) -> TAConsistencyViewRead:
+    if Role(user.role) != Role.INSTRUCTOR:
+        raise AppError(403, "forbidden", "Instructor access is required.")
+    session = _get_owned_session(db, session_id, user)
+    if session.status not in ANALYTICS_STATUSES:
+        raise analytics_not_available(session)
+
+    lanes = _load_lanes(db, session.id)
+    slots = _load_slots(db, session.id)
+    criteria = _load_criteria(db, session.id)
+    evaluations = _load_finalized_evaluations(db, session.id)
+    slot_by_id = {slot.id: slot for slot in slots}
+
+    finalized_by_lane: dict[int, list[Evaluation]] = {
+        lane.id: [] for lane in lanes
+    }
+    for evaluation in evaluations:
+        slot = slot_by_id.get(evaluation.slot_id)
+        if slot is not None and slot.lane_id in finalized_by_lane:
+            finalized_by_lane[slot.lane_id].append(evaluation)
+
+    overall_values_by_lane: dict[int, list[Fraction]] = {}
+    all_final_values: list[Fraction] = []
+    for lane in lanes:
+        values = [
+            Fraction(evaluation.final_score)
+            for evaluation in finalized_by_lane[lane.id]
+            if evaluation.final_score is not None
+        ]
+        overall_values_by_lane[lane.id] = values
+        all_final_values.extend(values)
+    session_mean_final = _mean(all_final_values)
+
+    overall_by_ta: list[OverallConsistencyCell] = []
+    for lane in lanes:
+        values = overall_values_by_lane[lane.id]
+        lane_average = _mean(values)
+        deviation, flagged = _consistency_deviation(
+            lane_average, session_mean_final
+        )
+        overall_by_ta.append(
+            OverallConsistencyCell(
+                ta_id=lane.ta_id,
+                ta_full_name=lane.ta.full_name,
+                lane_id=lane.id,
+                lane_order=lane.lane_order,
+                evaluation_count=len(finalized_by_lane[lane.id]),
+                average_final_score=_float_or_none(
+                    _round_fraction(lane_average)
+                    if lane_average is not None
+                    else None
+                ),
+                deviation_percentage_points=deviation,
+                flagged=flagged,
+            )
+        )
+
+    criteria_consistency: list[CriterionConsistency] = []
+    for criterion in criteria:
+        max_score = Fraction(criterion.max_score)
+        percentages_by_lane: dict[int, list[Fraction]] = {lane.id: [] for lane in lanes}
+        all_percentages: list[Fraction] = []
+        for lane in lanes:
+            for evaluation in finalized_by_lane[lane.id]:
+                score_row = next(
+                    (
+                        score
+                        for score in evaluation.criterion_scores
+                        if score.criterion_id == criterion.id
+                    ),
+                    None,
+                )
+                if score_row is None:
+                    continue
+                percentage = Fraction(score_row.awarded_score) / max_score * 100
+                percentages_by_lane[lane.id].append(percentage)
+                all_percentages.append(percentage)
+        session_mean_awarded = _mean(all_percentages)
+        cells: list[ConsistencyCell] = []
+        for lane in lanes:
+            values = percentages_by_lane[lane.id]
+            lane_average = _mean(values)
+            deviation, flagged = _consistency_deviation(
+                lane_average, session_mean_awarded
+            )
+            cells.append(
+                ConsistencyCell(
+                    ta_id=lane.ta_id,
+                    ta_full_name=lane.ta.full_name,
+                    lane_id=lane.id,
+                    lane_order=lane.lane_order,
+                    evaluation_count=len(values),
+                    average_awarded_percent=_float_or_none(
+                        _round_fraction(lane_average)
+                        if lane_average is not None
+                        else None
+                    ),
+                    deviation_percentage_points=deviation,
+                    flagged=flagged,
+                )
+            )
+        criteria_consistency.append(
+            CriterionConsistency(
+                criterion_id=criterion.id,
+                title=criterion.title,
+                max_score=float(criterion.max_score),
+                weight_percent=float(criterion.weight_percent),
+                display_order=criterion.display_order,
+                session_mean_awarded_percent=_float_or_none(
+                    _round_fraction(session_mean_awarded)
+                    if session_mean_awarded is not None
+                    else None
+                ),
+                by_ta=cells,
+            )
+        )
+
+    return TAConsistencyViewRead(
+        session_id=session.id,
+        status=SessionStatus(session.status),
+        informational_only=True,
+        note=ANALYTICS_NOTE,
+        threshold_percentage_points=float(
+            CONSISTENCY_THRESHOLD_PERCENTAGE_POINTS
+        ),
+        session_mean_final_score=_float_or_none(
+            _round_fraction(session_mean_final)
+            if session_mean_final is not None
+            else None
+        ),
+        overall_by_ta=overall_by_ta,
+        criteria=criteria_consistency,
+    )

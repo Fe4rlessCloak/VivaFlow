@@ -813,3 +813,80 @@ def test_analytics_completed_session_with_penalties_and_no_show(
             "pending_break_ends_at": None,
         },
     ]
+
+
+def test_ta_consistency_empty_active_session_returns_nulls_not_flagged(
+    client, clock
+) -> None:
+    env = _bootstrap(client, clock, ta_suffixes=["one", "two"])
+    _activate(client, env, clock)
+    lane_a, lane_b = env["lanes"]
+
+    response = client.get(
+        f"/api/v1/sessions/{env['session_id']}/analytics/ta-consistency",
+        headers=env["instructor_headers"],
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+
+    assert body["session_id"] == env["session_id"]
+    assert body["status"] == "active"
+    assert body["informational_only"] is True
+    assert "Informational only" in body["note"]
+    assert body["threshold_percentage_points"] == 15.0
+    assert body["session_mean_final_score"] is None
+
+    def ta_cell(lane):
+        return {
+            "ta_id": lane["ta_id"],
+            "ta_full_name": lane["ta_full_name"],
+            "lane_id": lane["id"],
+            "lane_order": lane["lane_order"],
+        }
+
+    assert [
+        {
+            "ta_id": lane_a["ta_id"],
+            "ta_full_name": lane_a["ta_full_name"],
+            "lane_id": lane_a["id"],
+            "lane_order": lane_a["lane_order"],
+            "evaluation_count": 0,
+            "average_final_score": None,
+            "deviation_percentage_points": None,
+            "flagged": False,
+        },
+        {
+            "ta_id": lane_b["ta_id"],
+            "ta_full_name": lane_b["ta_full_name"],
+            "lane_id": lane_b["id"],
+            "lane_order": lane_b["lane_order"],
+            "evaluation_count": 0,
+            "average_final_score": None,
+            "deviation_percentage_points": None,
+            "flagged": False,
+        },
+    ] == body["overall_by_ta"]
+
+    assert body["criteria"] == [
+        {
+            **{
+                "criterion_id": criterion["id"],
+                "title": criterion["title"],
+                "max_score": float(criterion["max_score"]),
+                "weight_percent": float(criterion["weight_percent"]),
+                "display_order": criterion["display_order"],
+                "session_mean_awarded_percent": None,
+            },
+            "by_ta": [
+                {
+                    **ta_cell(lane),
+                    "evaluation_count": 0,
+                    "average_awarded_percent": None,
+                    "deviation_percentage_points": None,
+                    "flagged": False,
+                }
+                for lane in (lane_a, lane_b)
+            ],
+        }
+        for criterion in env["criteria"]
+    ]
