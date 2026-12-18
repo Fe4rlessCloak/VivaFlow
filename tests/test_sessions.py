@@ -2,6 +2,8 @@ from datetime import timezone
 
 import pytest
 
+from app.db.session import SessionLocal
+from app.models.session import EvaluationSession, SessionStatus
 from app.models.user import Role
 from tests.helpers import (
     assert_error_envelope,
@@ -753,3 +755,107 @@ def test_session_schedule_update_revalidates_existing_scheduled_breaks(
         json={"after_slot_number": 2},
     )
     assert_error_envelope(unowned, 404, "session_not_found")
+
+
+def _set_session_status(session_id: int, status: str) -> None:
+    with SessionLocal() as db:
+        session = db.get(EvaluationSession, session_id)
+        assert session is not None
+        session.status = status
+        db.commit()
+
+
+def test_non_draft_session_is_readable_but_all_configuration_edits_are_rejected(
+    client, clock, instructor_headers
+) -> None:
+    session = _create_session(client, instructor_headers)
+    session_id = session["id"]
+    criterion = _add_criterion(client, instructor_headers, session_id)
+    lane = _create_lane(client, instructor_headers, session_id, clock, "frozen")
+    lane_break = client.post(
+        f"/api/v1/sessions/{session_id}/lanes/{lane['id']}/breaks",
+        headers=instructor_headers,
+        json={"after_slot_number": 2},
+    ).json()
+    other_ta = _provision_ta(clock, "frozen2")
+
+    _set_session_status(session_id, SessionStatus.OPEN.value)
+
+    read = client.get(f"/api/v1/sessions/{session_id}", headers=instructor_headers)
+    assert read.status_code == 200
+    assert read.json()["status"] == "open"
+
+    mutations = [
+        ("patch", f"/api/v1/sessions/{session_id}", {"title": "Changed"}),
+        ("delete", f"/api/v1/sessions/{session_id}", None),
+        (
+            "post",
+            f"/api/v1/sessions/{session_id}/rubric-criteria",
+            {"title": "New", "max_score": 10, "weight_percent": 10},
+        ),
+        (
+            "patch",
+            f"/api/v1/sessions/{session_id}/rubric-criteria/{criterion['id']}",
+            {"title": "Changed"},
+        ),
+        (
+            "put",
+            f"/api/v1/sessions/{session_id}/rubric-criteria/reorder",
+            {"criterion_ids": [criterion["id"]]},
+        ),
+        (
+            "delete",
+            f"/api/v1/sessions/{session_id}/rubric-criteria/{criterion['id']}",
+            None,
+        ),
+        (
+            "post",
+            f"/api/v1/sessions/{session_id}/lanes",
+            {"ta_id": other_ta},
+        ),
+        (
+            "patch",
+            f"/api/v1/sessions/{session_id}/lanes/{lane['id']}",
+            {"ta_id": other_ta},
+        ),
+        ("delete", f"/api/v1/sessions/{session_id}/lanes/{lane['id']}", None),
+        (
+            "post",
+            f"/api/v1/sessions/{session_id}/lanes/{lane['id']}/breaks",
+            {"after_slot_number": 3},
+        ),
+        (
+            "patch",
+            f"/api/v1/sessions/{session_id}/lanes/{lane['id']}/breaks/{lane_break['id']}",
+            {"after_slot_number": 3},
+        ),
+        (
+            "delete",
+            f"/api/v1/sessions/{session_id}/lanes/{lane['id']}/breaks/{lane_break['id']}",
+            None,
+        ),
+    ]
+    for method, path, payload in mutations:
+        kwargs = {"headers": instructor_headers}
+        if payload is not None:
+            kwargs["json"] = payload
+        response = getattr(client, method)(path, **kwargs)
+        assert_error_envelope(response, 409, "session_not_draft")
+
+    for status in (SessionStatus.ACTIVE.value, SessionStatus.COMPLETED.value):
+        _set_session_status(session_id, status)
+        response = client.patch(
+            f"/api/v1/sessions/{session_id}",
+            headers=instructor_headers,
+            json={"title": "Still frozen"},
+        )
+        assert_error_envelope(response, 409, "session_not_draft")
+
+
+def test_session_create_cannot_set_lifecycle_status(client, instructor_headers) -> None:
+    response = client.post(
+        "/api/v1/sessions",
+        headers=instructor_headers,
+        json=session_payload(status="open"),
+    )
+    assert_error_envelope(response, 422, "validation_error")
