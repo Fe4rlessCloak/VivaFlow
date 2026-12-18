@@ -344,7 +344,7 @@ def test_post_live_break_on_idle_lane_starts_now_blocks_start_and_pushes_etas(
     ]
 
 
-def test_live_break_posted_during_viva_is_pending_then_starts_at_actual_end(
+def test_live_break_posted_during_slot_is_pending_then_starts_at_actual_end(
     client, clock
 ) -> None:
     env = _bootstrap_lane(client, clock)
@@ -402,7 +402,7 @@ def test_live_break_posted_during_viva_is_pending_then_starts_at_actual_end(
 
     pending_live = _live(client, env["session_id"], student_b_headers)
     assert pending_live["position"] == 2
-    assert pending_live["viva_in_progress"] is True
+    assert pending_live["slot_in_progress"] is True
     assert pending_live["on_break"] is False
     assert pending_live["break_status"] == "pending"
     assert pending_live["pending_break_ends_at"] == _iso(_at(27))
@@ -433,7 +433,7 @@ def test_live_break_posted_during_viva_is_pending_then_starts_at_actual_end(
     assert active_live["break_ends_at"] == _iso(_at(30))
     assert active_live["break_status"] == "active"
     assert active_live["estimated_start"] == _iso(_at(30))
-    assert active_live["viva_in_progress"] is False
+    assert active_live["slot_in_progress"] is False
 
     events = _events(client, env)
     assert [
@@ -571,7 +571,7 @@ def test_early_end_of_active_live_break_pulls_etas_back_and_records_event(
     assert all(event["slot_id"] is None for event in events)
 
 
-def test_cancel_pending_live_break_before_viva_end_recalculates_etas(
+def test_cancel_pending_live_break_before_slot_end_recalculates_etas(
     client, clock
 ) -> None:
     env = _bootstrap_lane(client, clock)

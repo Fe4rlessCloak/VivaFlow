@@ -21,12 +21,12 @@ from app.models.session import (
 )
 from app.models.user import User
 from app.services.access import (
-    booking_not_found,
     get_owned_session,
     get_session,
     require_instructor,
     resolve_staff_slot_context,
     session_not_active,
+    slot_not_booked,
     slot_not_found,
 )
 from app.services.queue_errors import slot_not_in_progress
@@ -85,7 +85,7 @@ def incomplete_evaluation(missing_criterion_ids: list[int]) -> AppError:
     return AppError(
         409,
         "incomplete_evaluation",
-        "Every Rubric Criterion must be scored before completing the viva.",
+        "Every Rubric Criterion must be scored before completing the Slot.",
         details={"missing_criterion_ids": missing_criterion_ids},
     )
 
@@ -756,7 +756,7 @@ def get_student_evaluation(
         )
     )
     if slot is None:
-        raise booking_not_found()
+        raise slot_not_booked()
     evaluation = db.scalar(
         select(Evaluation).where(Evaluation.slot_id == slot.id)
     )

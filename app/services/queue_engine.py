@@ -48,8 +48,8 @@ def project_lane(
     """Project a Lane's ESTs according to the Hybrid Ripple rules.
 
     - Slots are processed by ``queue_position`` (stable ties by id).
-    - Completed vivas finish at their actual end.
-    - An in-progress viva projects finish at
+    - Completed Slots finish at their actual end.
+    - An in-progress Slot projects finish at
       ``max(now, actual_start + slot_duration_mins)``.
     - A waiting/not-checked-in Slot starts at
       ``max(scheduled_start, now, previous projected finish, active break end)``.

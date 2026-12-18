@@ -277,7 +277,7 @@ def test_student_cancels_and_rebooks_before_session_is_active(
         f"/api/v1/sessions/{session['id']}/slots/{first_slot_id}/booking",
         headers=student_headers,
     )
-    assert_error_envelope(cancel_again, 404, "booking_not_found")
+    assert_error_envelope(cancel_again, 404, "slot_not_booked")
 
     rebooked = client.post(
         f"/api/v1/sessions/{session['id']}/slots/{second_slot_id}/book",
@@ -412,7 +412,7 @@ def test_student_booking_boundaries_block_staff_and_other_students(
     other_student_cancel = client.delete(
         cancel_url, headers=student_b_headers
     )
-    assert_error_envelope(other_student_cancel, 404, "booking_not_found")
+    assert_error_envelope(other_student_cancel, 404, "slot_not_booked")
     other_student_book_taken = client.post(
         book_url, headers=student_b_headers
     )
@@ -423,7 +423,7 @@ def test_student_booking_boundaries_block_staff_and_other_students(
         f"/api/v1/sessions/{session['id']}/slots/{second_slot_id}/booking",
         headers=student_a_headers,
     )
-    assert_error_envelope(cancel_free_slot, 404, "booking_not_found")
+    assert_error_envelope(cancel_free_slot, 404, "slot_not_booked")
 
     owner_view = client.get(
         f"/api/v1/sessions/{session['id']}", headers=instructor_headers

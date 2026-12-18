@@ -25,7 +25,7 @@ from app.schemas.analytics import (
     ConsistencyCell,
     DurationSummary,
     LaneLiveStatus,
-    LiveViva,
+    CurrentSlot,
     OverallConsistencyCell,
     PenaltySummary,
     PerTAAnalytics,
@@ -383,11 +383,11 @@ def _build_analytics(
         override_count=_count_penalty_overrides(db, session.id),
     )
 
-    # Live Lane status (per Lane identity, counts, current viva, Break state).
+    # Live Lane status (per Lane identity, counts, in-progress Slot, Break state).
     lanes_status: list[LaneLiveStatus] = []
     for lane in lanes:
         lane_slots = slots_by_lane.get(lane.id, [])
-        current_viva_slot = next(
+        in_progress_slot = next(
             (
                 slot
                 for slot in lane_slots
@@ -395,13 +395,13 @@ def _build_analytics(
             ),
             None,
         )
-        current_viva = None
-        if current_viva_slot is not None:
-            student = current_viva_slot.student
-            current_viva = LiveViva(
-                slot_id=current_viva_slot.id,
-                slot_number=current_viva_slot.slot_number,
-                student_id=current_viva_slot.student_id,
+        current_slot = None
+        if in_progress_slot is not None:
+            student = in_progress_slot.student
+            current_slot = CurrentSlot(
+                slot_id=in_progress_slot.id,
+                slot_number=in_progress_slot.slot_number,
+                student_id=in_progress_slot.student_id,
                 student_full_name=(
                     student.full_name if student is not None else None
                 ),
@@ -410,7 +410,7 @@ def _build_analytics(
                     if student is not None
                     else None
                 ),
-                actual_start=current_viva_slot.actual_start,
+                actual_start=in_progress_slot.actual_start,
             )
         if session.status == SessionStatus.COMPLETED.value:
             on_break = False
@@ -436,7 +436,7 @@ def _build_analytics(
                 ta_id=lane.ta_id,
                 ta_full_name=lane.ta.full_name,
                 slot_progress=_progress_counts(lane_slots),
-                current_viva=current_viva,
+                current_slot=current_slot,
                 on_break=on_break,
                 break_ends_at=break_ends_at,
                 break_status=break_status,

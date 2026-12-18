@@ -8,7 +8,7 @@ from app.core.errors import AppError
 from app.models.session import Slot, SlotStatus
 from app.models.user import Role, User
 from app.services.access import (
-    booking_not_found,
+    slot_not_booked,
     ensure_session_open,
     get_owned_session,
     get_session,
@@ -74,13 +74,13 @@ def book_slot(
     if slot.status != SlotStatus.OPEN.value or slot.student_id is not None:
         raise slot_not_available()
 
-    existing_booking = db.scalar(
+    existing_slot = db.scalar(
         select(Slot.id).where(
             Slot.session_id == session.id,
             Slot.student_id == student.id,
         )
     )
-    if existing_booking is not None:
+    if existing_slot is not None:
         raise already_booked()
 
     mark_slot_booked(slot, student.id, now)
@@ -95,7 +95,7 @@ def book_slot(
     return slot
 
 
-def cancel_booking(
+def cancel_slot(
     db: Session,
     *,
     session_id: int,
@@ -111,7 +111,7 @@ def cancel_booking(
         slot.student_id != student.id
         or slot.status != SlotStatus.WAITING.value
     ):
-        raise booking_not_found()
+        raise slot_not_booked()
 
     _mark_open(slot, now)
     db.commit()
@@ -150,7 +150,7 @@ def assign_slot(
     if slot.status != SlotStatus.OPEN.value or slot.student_id is not None:
         raise slot_not_available()
 
-    existing_booking = db.scalar(
+    existing_slot = db.scalar(
         select(Slot)
         .where(
             Slot.session_id == session.id,
@@ -158,8 +158,8 @@ def assign_slot(
         )
         .with_for_update()
     )
-    if existing_booking is not None:
-        _mark_open(existing_booking, now)
+    if existing_slot is not None:
+        _mark_open(existing_slot, now)
         db.flush()
 
     mark_slot_booked(slot, student.id, now)

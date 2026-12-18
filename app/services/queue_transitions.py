@@ -34,7 +34,7 @@ from app.services.queue_errors import (
     slot_not_in_progress,
     slot_not_next,
     slot_not_waiting,
-    viva_in_progress,
+    slot_in_progress,
 )
 from app.services.queue_events import record_queue_event
 from app.services.queue_projection import lock_lane_slots, recalculate_lane
@@ -131,7 +131,7 @@ def start_slot(
         None,
     )
     if in_progress is not None:
-        raise viva_in_progress(in_progress.id)
+        raise slot_in_progress(in_progress.id)
     if target.status != SlotStatus.CHECKED_IN.value:
         raise slot_not_checked_in()
 

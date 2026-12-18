@@ -127,12 +127,12 @@ class EvaluationCorrectionRequest(StrictRequest):
         return self
 
 
-class CompleteVivaRequest(StrictRequest):
+class CompleteEvaluationRequest(StrictRequest):
     criterion_scores: list[CriterionScoreInput] | None = None
     feedback_notes: str | None = None
 
     @model_validator(mode="after")
-    def _check_fields(self) -> CompleteVivaRequest:
+    def _check_fields(self) -> CompleteEvaluationRequest:
         if (
             "criterion_scores" in self.model_fields_set
             and self.criterion_scores is None

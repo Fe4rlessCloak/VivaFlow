@@ -1176,7 +1176,7 @@ def test_student_evaluation_privacy_hides_drafts_peers_and_feedback(
     outsider_read = _get_student_evaluation(
         client, env["session_id"], outsider_headers
     )
-    assert_error_envelope(outsider_read, 404, "booking_not_found")
+    assert_error_envelope(outsider_read, 404, "slot_not_booked")
     missing_session = _get_student_evaluation(
         client, 999999, student_headers
     )

@@ -18,7 +18,7 @@ from app.models.session import (
 )
 from app.models.user import User
 from app.services.access import (
-    booking_not_found,
+    slot_not_booked,
     get_session,
     resolve_staff_lane,
 )
@@ -52,7 +52,7 @@ class StudentLiveSnapshot:
     slot: Slot
     position: int | None
     estimated_start: datetime | None
-    viva_in_progress: bool
+    slot_in_progress: bool
     current_projected_end: datetime | None
     on_break: bool
     break_ends_at: datetime | None
@@ -177,7 +177,7 @@ def get_student_live_view(
         )
     )
     if initial is None:
-        raise booking_not_found()
+        raise slot_not_booked()
 
     slots = lock_lane_slots(db, initial.lane_id)
     lane = db.get(Lane, initial.lane_id)
@@ -190,7 +190,7 @@ def get_student_live_view(
         None,
     )
     if target_index is None:
-        raise booking_not_found()
+        raise slot_not_booked()
     target = slots[target_index]
     projection = recalculate_lane(
         db, session=session, lane=lane, slots=slots, now=now
@@ -213,7 +213,7 @@ def get_student_live_view(
         position = ahead + 1
 
     estimated_start = projection.estimated_starts[target.id]
-    viva_in_progress = projection.in_progress_slot_id is not None
+    slot_in_progress = projection.in_progress_slot_id is not None
     current_projected_end = projection.in_progress_projected_end
     db.commit()
     return StudentLiveSnapshot(
@@ -222,7 +222,7 @@ def get_student_live_view(
         slot=target,
         position=position,
         estimated_start=estimated_start,
-        viva_in_progress=viva_in_progress,
+        slot_in_progress=slot_in_progress,
         current_projected_end=current_projected_end,
         on_break=on_break,
         break_ends_at=break_ends_at,

@@ -30,11 +30,11 @@ def slot_not_next(blocking_slot_id: int) -> AppError:
     )
 
 
-def viva_in_progress(blocking_slot_id: int) -> AppError:
+def slot_in_progress(blocking_slot_id: int) -> AppError:
     return AppError(
         409,
-        "viva_in_progress",
-        "A viva is already in progress in this Lane.",
+        "slot_in_progress",
+        "A Slot is already in progress in this Lane.",
         details={"slot_id": blocking_slot_id},
     )
 
@@ -43,5 +43,5 @@ def slot_not_in_progress() -> AppError:
     return AppError(
         409,
         "slot_not_in_progress",
-        "Slot does not have a viva in progress.",
+        "Slot is not in progress.",
     )

@@ -10,7 +10,7 @@ from app.models.session import (
     UNRESOLVED_SLOT_STATUS_VALUES,
 )
 from app.services.access import (
-    booking_not_found,
+    slot_not_booked,
     lane_not_found,
     resolve_staff_lane,
     resolve_staff_slot_context,
@@ -42,7 +42,7 @@ from app.services.queue_errors import (
     slot_not_in_progress,
     slot_not_next,
     slot_not_waiting,
-    viva_in_progress,
+    slot_in_progress,
 )
 from app.services.queue_events import list_queue_events, record_queue_event
 from app.services.queue_overrides import (
@@ -73,8 +73,7 @@ __all__ = [
     "StudentLiveSnapshot",
     "TERMINAL_SLOT_STATUSES",
     "UNRESOLVED_SLOT_STATUSES",
-    "booking_not_found",
-    "cancel_live_break",
+        "cancel_live_break",
     "check_in_slot",
     "complete_slot",
     "end_live_break",
@@ -106,9 +105,10 @@ __all__ = [
     "slot_not_checked_in",
     "slot_not_in_progress",
     "slot_not_next",
+    "slot_not_booked",
     "slot_not_waiting",
     "slot_not_found",
     "start_slot",
     "sweep_lane_no_shows",
-    "viva_in_progress",
+    "slot_in_progress",
 ]

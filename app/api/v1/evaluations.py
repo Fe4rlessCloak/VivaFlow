@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, Query
 from app.api.deps import DbSession, Now, require_roles
 from app.models.user import Role, User
 from app.schemas.evaluation import (
-    CompleteVivaRequest,
+    CompleteEvaluationRequest,
     CriterionScoreRead,
     EvaluationCorrectionRequest,
     EvaluationDraftUpdate,
@@ -27,7 +27,7 @@ def score_inputs_from_payload(
     payload: (
         EvaluationDraftUpdate
         | EvaluationCorrectionRequest
-        | CompleteVivaRequest
+        | CompleteEvaluationRequest
         | None
     ),
 ) -> list[ScoreInput] | None:

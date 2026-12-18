@@ -253,7 +253,7 @@ def complete_session(
             409,
             "session_completion_blocked",
             "Evaluation Session cannot be completed while booked Slots are not "
-            "terminal or a viva is in progress.",
+            "terminal or a Slot is in progress.",
             details={"blocking_slot_count": len(blocking_slots)},
         )
     session.status = SessionStatus.COMPLETED.value

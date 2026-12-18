@@ -27,7 +27,7 @@ def lane_on_break(break_ends_at: datetime) -> AppError:
     return AppError(
         409,
         "lane_on_break",
-        "Lane is on a live Break and cannot start a viva yet.",
+        "Lane is on a live Break and cannot start a Slot yet.",
         details={"break_ends_at": break_ends_at.isoformat()},
     )
 
@@ -136,13 +136,13 @@ def _pending_live_break_end(
     )
     if in_progress is not None:
         effective_start = in_progress.actual_start or in_progress.scheduled_start
-        viva_end = max(
+        slot_end = max(
             now, effective_start + timedelta(minutes=slot_duration_mins)
         )
     else:
-        viva_end = now
+        slot_end = now
     duration = timedelta(minutes=pending.duration_mins or 0)
-    return pending, viva_end + duration
+    return pending, slot_end + duration
 
 
 def pending_live_break_end(
@@ -424,7 +424,7 @@ def activate_pending_live_break(
     lane: Lane,
     now: datetime,
 ) -> LaneBreak | None:
-    """Start a pending live Break when the current viva completes."""
+    """Start a pending live Break when the current Slot completes."""
     pending_break = db.scalar(
         select(LaneBreak)
         .where(

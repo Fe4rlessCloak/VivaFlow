@@ -13,7 +13,7 @@ from app.schemas.session import SlotRead
 from app.services import auto_assign as auto_assign_service
 from app.services import bookings as booking_service
 
-router = APIRouter(prefix="/sessions", tags=["bookings"])
+router = APIRouter(prefix="/sessions", tags=["slots"])
 
 StudentUser = Annotated[User, Depends(require_roles(Role.STUDENT))]
 InstructorUser = Annotated[User, Depends(require_roles(Role.INSTRUCTOR))]
@@ -41,14 +41,14 @@ def book_slot(
 @router.delete(
     "/{session_id}/slots/{slot_id}/booking", response_model=SlotRead
 )
-def cancel_booking(
+def cancel_slot(
     session_id: int,
     slot_id: int,
     db: DbSession,
     now: Now,
     current_user: StudentUser,
 ) -> SlotRead:
-    slot = booking_service.cancel_booking(
+    slot = booking_service.cancel_slot(
         db,
         session_id=session_id,
         slot_id=slot_id,

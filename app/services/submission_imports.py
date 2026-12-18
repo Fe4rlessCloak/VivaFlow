@@ -210,7 +210,7 @@ def _parse_csv(
                         parsed_submitted_at=parsed,
                         outcome=SubmissionImportOutcome.NOT_BOOKED,
                         message=(
-                            "Student is not booked in this Evaluation Session."
+                            "Student does not hold a Slot in this Evaluation Session."
                         ),
                         student_id=student.id,
                     )

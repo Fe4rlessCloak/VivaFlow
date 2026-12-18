@@ -31,11 +31,11 @@ def slot_not_found() -> AppError:
     return AppError(404, "slot_not_found", "Slot not found.")
 
 
-def booking_not_found() -> AppError:
+def slot_not_booked() -> AppError:
     return AppError(
         404,
-        "booking_not_found",
-        "No Slot booked in this Evaluation Session.",
+        "slot_not_booked",
+        "You do not have a Slot booked in this Evaluation Session.",
     )
 
 
@@ -57,7 +57,7 @@ def session_not_open() -> AppError:
     return AppError(
         409,
         "session_not_open",
-        "Evaluation Session is not open for booking changes.",
+        "Evaluation Session is not open for Slot changes.",
     )
 
 
