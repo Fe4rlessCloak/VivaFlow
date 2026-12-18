@@ -374,3 +374,72 @@ def test_booking_and_cancel_are_rejected_once_session_is_active_or_completed(
         headers=student_headers,
     )
     assert_error_envelope(cancel_completed, 409, "session_not_open")
+
+
+def test_student_booking_boundaries_block_staff_and_other_students(
+    client, clock
+) -> None:
+    instructor_headers = _setup_instructor(client, clock)
+    session = _create_open_session(client, clock, instructor_headers)
+    ta_headers = _ta_headers(client, "one")
+    student_a, student_a_headers = _register_and_login_student(client, "a")
+    _, student_b_headers = _register_and_login_student(client, "b")
+    slot_ids = _free_slot_ids(client, student_a_headers, session["id"])
+    first_slot_id, second_slot_id = slot_ids[0], slot_ids[1]
+    book_url = (
+        f"/api/v1/sessions/{session['id']}/slots/{first_slot_id}/book"
+    )
+    cancel_url = (
+        f"/api/v1/sessions/{session['id']}/slots/{first_slot_id}/booking"
+    )
+
+    unauth_book = client.post(book_url)
+    assert_error_envelope(unauth_book, 401, "not_authenticated")
+    ta_book = client.post(book_url, headers=ta_headers)
+    assert_error_envelope(ta_book, 403, "forbidden")
+    instructor_book = client.post(book_url, headers=instructor_headers)
+    assert_error_envelope(instructor_book, 403, "forbidden")
+
+    booked = client.post(book_url, headers=student_a_headers)
+    assert booked.status_code == 200, booked.text
+
+    unauth_cancel = client.delete(cancel_url)
+    assert_error_envelope(unauth_cancel, 401, "not_authenticated")
+    ta_cancel = client.delete(cancel_url, headers=ta_headers)
+    assert_error_envelope(ta_cancel, 403, "forbidden")
+    instructor_cancel = client.delete(cancel_url, headers=instructor_headers)
+    assert_error_envelope(instructor_cancel, 403, "forbidden")
+
+    other_student_cancel = client.delete(
+        cancel_url, headers=student_b_headers
+    )
+    assert_error_envelope(other_student_cancel, 404, "booking_not_found")
+    other_student_book_taken = client.post(
+        book_url, headers=student_b_headers
+    )
+    assert_error_envelope(
+        other_student_book_taken, 409, "slot_not_available"
+    )
+    cancel_free_slot = client.delete(
+        f"/api/v1/sessions/{session['id']}/slots/{second_slot_id}/booking",
+        headers=student_a_headers,
+    )
+    assert_error_envelope(cancel_free_slot, 404, "booking_not_found")
+
+    owner_view = client.get(
+        f"/api/v1/sessions/{session['id']}", headers=instructor_headers
+    )
+    slots_by_id = {slot["id"]: slot for slot in owner_view.json()["slots"]}
+    assert slots_by_id[first_slot_id]["status"] == "waiting"
+    assert slots_by_id[first_slot_id]["student_id"] == student_a["id"]
+
+    missing_session = client.post(
+        f"/api/v1/sessions/999999/slots/{first_slot_id}/book",
+        headers=student_a_headers,
+    )
+    assert_error_envelope(missing_session, 404, "session_not_found")
+    missing_slot = client.post(
+        f"/api/v1/sessions/{session['id']}/slots/999999/book",
+        headers=student_a_headers,
+    )
+    assert_error_envelope(missing_slot, 404, "slot_not_found")
