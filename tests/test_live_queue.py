@@ -722,3 +722,226 @@ def test_start_guards_unchecked_not_next_in_progress_non_active_and_scope(
         "check_in",
         "start",
     ]
+
+
+def _complete(
+    client,
+    session_id: int,
+    slot_id: int,
+    headers: dict[str, str],
+):
+    return client.post(
+        f"/api/v1/sessions/{session_id}/slots/{slot_id}/complete",
+        headers=headers,
+    )
+
+
+def test_complete_marks_completed_recalculates_and_records_event(
+    client, clock
+) -> None:
+    env = _bootstrap_lane(client, clock)
+    student_a, student_a_headers = _register_student(client, "complete-a")
+    student_b, student_b_headers = _register_student(client, "complete-b")
+    first_slot_id = env["slots"][0]["id"]
+    second_slot_id = env["slots"][1]["id"]
+    _book(client, env["session_id"], first_slot_id, student_a_headers)
+    _book(client, env["session_id"], second_slot_id, student_b_headers)
+    _activate(client, env["session_id"], env["instructor_headers"], clock)
+
+    clock.current = _at(1)
+    assert (
+        _check_in(
+            client, env["session_id"], first_slot_id, student_a_headers
+        ).status_code
+        == 200
+    )
+    clock.current = _at(2)
+    assert (
+        _start(
+            client, env["session_id"], first_slot_id, env["ta_headers"]
+        ).status_code
+        == 200
+    )
+    clock.current = _at(20)
+    response = _complete(
+        client, env["session_id"], first_slot_id, env["instructor_headers"]
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["id"] == first_slot_id
+    assert body["status"] == "completed"
+    assert body["actual_start"] == _iso(_at(2))
+    assert body["actual_end"] == _iso(_at(20))
+
+    queue = client.get(
+        f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}/queue",
+        headers=env["ta_headers"],
+    )
+    assert queue.status_code == 200, queue.text
+    queue_body = queue.json()
+    assert queue_body["in_progress_slot_id"] is None
+    assert queue_body["next_unresolved_slot_id"] == second_slot_id
+    assert queue_body["slots"][0]["status"] == "completed"
+    assert queue_body["slots"][1]["estimated_start"] == _iso(_at(20))
+
+    live_b = client.get(
+        f"/api/v1/sessions/{env['session_id']}/me/live",
+        headers=student_b_headers,
+    )
+    assert live_b.status_code == 200, live_b.text
+    live_b_body = live_b.json()
+    assert live_b_body["position"] == 1
+    assert live_b_body["viva_in_progress"] is False
+    assert live_b_body["current_projected_end"] is None
+    assert live_b_body["estimated_start"] == _iso(_at(20))
+    live_a = client.get(
+        f"/api/v1/sessions/{env['session_id']}/me/live",
+        headers=student_a_headers,
+    )
+    assert live_a.status_code == 200, live_a.text
+    assert live_a.json()["position"] is None
+    assert live_a.json()["slot"]["status"] == "completed"
+
+    events = client.get(
+        f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}/queue-events",
+        headers=env["instructor_headers"],
+    )
+    assert events.status_code == 200, events.text
+    assert [
+        (event["event_type"], event["actor_id"], event["created_at"])
+        for event in events.json()
+    ] == [
+        ("check_in", student_a["id"], _iso(_at(1))),
+        ("start", env["ta_id"], _iso(_at(2))),
+        ("complete", env["instructor_id"], _iso(_at(20))),
+    ]
+
+
+def test_owner_instructor_can_start_and_complete_in_own_lane(
+    client, clock
+) -> None:
+    env = _bootstrap_lane(client, clock)
+    _, student_headers = _register_student(client, "owner-op")
+    first_slot_id = env["slots"][0]["id"]
+    _book(client, env["session_id"], first_slot_id, student_headers)
+    _activate(client, env["session_id"], env["instructor_headers"], clock)
+    clock.current = _at(1)
+    assert (
+        _check_in(
+            client, env["session_id"], first_slot_id, student_headers
+        ).status_code
+        == 200
+    )
+    clock.current = _at(2)
+    started = _start(
+        client, env["session_id"], first_slot_id, env["instructor_headers"]
+    )
+    assert started.status_code == 200, started.text
+    assert started.json()["status"] == "in_progress"
+    clock.current = _at(18)
+    completed = _complete(
+        client, env["session_id"], first_slot_id, env["instructor_headers"]
+    )
+    assert completed.status_code == 200, completed.text
+    assert completed.json()["status"] == "completed"
+    assert completed.json()["actual_end"] == _iso(_at(18))
+
+
+def test_complete_guards_and_scope(client, clock) -> None:
+    env = _bootstrap_lane(client, clock, second_ta_suffix="two")
+    assert env["second_ta"] is not None
+    _, student_a_headers = _register_student(client, "completeguard-a")
+    _, student_b_headers = _register_student(client, "completeguard-b")
+    first_slot_id = env["slots"][0]["id"]
+    second_slot_id = env["slots"][1]["id"]
+    _book(client, env["session_id"], first_slot_id, student_a_headers)
+    _book(client, env["session_id"], second_slot_id, student_b_headers)
+
+    open_attempt = _complete(
+        client, env["session_id"], first_slot_id, env["ta_headers"]
+    )
+    assert_error_envelope(open_attempt, 409, "session_not_active")
+
+    _activate(client, env["session_id"], env["instructor_headers"], clock)
+    clock.current = _at(1)
+    waiting_attempt = _complete(
+        client, env["session_id"], first_slot_id, env["ta_headers"]
+    )
+    assert_error_envelope(waiting_attempt, 409, "slot_not_in_progress")
+
+    assert (
+        _check_in(
+            client, env["session_id"], first_slot_id, student_a_headers
+        ).status_code
+        == 200
+    )
+    clock.current = _at(2)
+    assert (
+        _start(
+            client, env["session_id"], first_slot_id, env["ta_headers"]
+        ).status_code
+        == 200
+    )
+    clock.current = _at(3)
+
+    unauth = client.post(
+        f"/api/v1/sessions/{env['session_id']}/slots/{first_slot_id}/complete"
+    )
+    assert_error_envelope(unauth, 401, "not_authenticated")
+    student_attempt = _complete(
+        client, env["session_id"], first_slot_id, student_a_headers
+    )
+    assert_error_envelope(student_attempt, 403, "forbidden")
+    other_ta = _complete(
+        client, env["session_id"], first_slot_id, env["second_ta"]["headers"]
+    )
+    assert_error_envelope(other_ta, 404, "lane_not_found")
+
+    provision_user(
+        now=clock.now(),
+        role="instructor",
+        full_name="Dr Imran Malik",
+        registration_number="STAFF-INS-Q7-B",
+        email="imran.q7@vivaflow.dev",
+        password="other-instructor-pass",
+    )
+    other_instructor_headers = auth_headers(
+        login_token(client, "imran.q7@vivaflow.dev", "other-instructor-pass")
+    )
+    other_instructor = _complete(
+        client, env["session_id"], first_slot_id, other_instructor_headers
+    )
+    assert_error_envelope(other_instructor, 404, "session_not_found")
+    missing_session = _complete(
+        client, 999999, first_slot_id, env["ta_headers"]
+    )
+    assert_error_envelope(missing_session, 404, "session_not_found")
+    missing_slot = _complete(
+        client, env["session_id"], 999999, env["ta_headers"]
+    )
+    assert_error_envelope(missing_slot, 404, "slot_not_found")
+    not_in_progress = _complete(
+        client, env["session_id"], second_slot_id, env["ta_headers"]
+    )
+    assert_error_envelope(not_in_progress, 409, "slot_not_in_progress")
+
+    completed = _complete(
+        client, env["session_id"], first_slot_id, env["ta_headers"]
+    )
+    assert completed.status_code == 200, completed.text
+    assert completed.json()["status"] == "completed"
+    repeat = _complete(
+        client, env["session_id"], first_slot_id, env["ta_headers"]
+    )
+    assert_error_envelope(repeat, 409, "slot_not_in_progress")
+
+    events = client.get(
+        f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}/queue-events",
+        headers=env["ta_headers"],
+    )
+    assert [event["event_type"] for event in events.json()] == [
+        "check_in",
+        "start",
+        "complete",
+    ]
+    assert events.json()[-1]["actor_id"] == env["ta_id"]
