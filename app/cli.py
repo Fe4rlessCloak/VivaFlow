@@ -2,6 +2,7 @@ import argparse
 import sys
 
 from app.core.clock import get_now
+from app.core.errors import AppError
 from app.db.session import SessionLocal
 from app.models.user import Role
 from app.services.accounts import (
@@ -10,18 +11,26 @@ from app.services.accounts import (
     provision_account,
     seed_accounts,
 )
+from app.services.demo_seed import seed_demo
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m app.cli",
-        description="VivaFlow account provisioning CLI.",
+        description="VivaFlow account provisioning and demo seed CLI.",
     )
     subcommands = parser.add_subparsers(dest="command", required=True)
 
     subcommands.add_parser(
         "seed-accounts",
         help="Idempotently create the default instructor, TA, and student accounts.",
+    )
+    subcommands.add_parser(
+        "seed-demo",
+        help=(
+            "Idempotently create demo accounts, an open Evaluation Session with "
+            "rubric, breaks, slots, bookings, and a sample Submission Import."
+        ),
     )
 
     provision = subcommands.add_parser(
@@ -57,6 +66,24 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 return 0
 
+            if args.command == "seed-demo":
+                result = seed_demo(session, now=now)
+                state = "created" if result.session_created else "existing"
+                print(
+                    f"accounts created={result.accounts_created} "
+                    f"existing={result.accounts_existing}"
+                )
+                print(
+                    f"{state} evaluation_session id={result.session_id} "
+                    f"slots={result.slot_count} "
+                    f"booked_slots={result.booked_slot_count}"
+                )
+                print(
+                    f"submission_import id={result.submission_import_id} "
+                    f"file=demo-submission-import.csv"
+                )
+                return 0
+
             result = provision_account(
                 session,
                 role=args.role,
@@ -70,8 +97,8 @@ def main(argv: list[str] | None = None) -> int:
             state = "created" if result.created else "existing"
             print(f"{state} {result.user.role} {result.user.email} id={result.user.id}")
             return 0
-    except (AccountConflictError, ValueError) as exc:
-        print(str(exc), file=sys.stderr)
+    except (AccountConflictError, AppError, ValueError) as exc:
+        print(getattr(exc, "message", str(exc)), file=sys.stderr)
         return 1
 
 
