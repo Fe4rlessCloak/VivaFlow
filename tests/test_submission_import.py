@@ -570,3 +570,253 @@ def test_import_flags_finalized_rows_without_changing_slot_or_score(
     )
     assert detail.status_code == 200, detail.text
     assert detail.json() == second_body
+
+
+def test_import_permissions_and_draft_gating(client, clock) -> None:
+    env = _bootstrap(client, clock, publish=False)
+    student, student_headers = _register_student(client, "perm")
+    unassigned_ta_id, unassigned_ta_headers = _provision_ta(
+        client, clock, "unassigned"
+    )
+    other_instructor_id, other_instructor_headers = _provision_instructor(
+        client,
+        clock,
+        email="other.instructor.q11@vivaflow.dev",
+        registration_number="STAFF-INS-Q11-OTHER",
+        full_name="Dr Imran Malik",
+        password="other-instructor-pass",
+    )
+    assert unassigned_ta_id != env["ta_id"]
+    assert other_instructor_id != env["instructor_id"]
+
+    csv_text = (
+        "reg_no,submitted_at\n"
+        "FA23-BCS-Q11-PERM,2026-01-20T09:15:00Z\n"
+    )
+    upload_url = f"/api/v1/sessions/{env['session_id']}/submission-imports"
+
+    assert_error_envelope(
+        client.post(upload_url, headers=env["instructor_headers"], json={"csv": csv_text}),
+        409,
+        "submission_import_not_allowed",
+    )
+    assert_error_envelope(
+        client.post(upload_url, headers=env["ta_headers"], json={"csv": csv_text}),
+        409,
+        "submission_import_not_allowed",
+    )
+    for blocked_headers, status_code, code in (
+        (unassigned_ta_headers, 404, "session_not_found"),
+        (other_instructor_headers, 404, "session_not_found"),
+        (student_headers, 403, "forbidden"),
+    ):
+        assert_error_envelope(
+            client.post(
+                upload_url, headers=blocked_headers, json={"csv": csv_text}
+            ),
+            status_code,
+            code,
+        )
+    assert_error_envelope(
+        client.post(upload_url, json={"csv": csv_text}),
+        401,
+        "not_authenticated",
+    )
+
+    published = client.post(
+        f"/api/v1/sessions/{env['session_id']}/publish",
+        headers=env["instructor_headers"],
+    )
+    assert published.status_code == 200, published.text
+    slots = sorted(
+        (
+            slot
+            for slot in published.json()["slots"]
+            if slot["lane_id"] == env["lane_id"]
+        ),
+        key=lambda slot: slot["slot_number"],
+    )
+    slot_id = slots[0]["id"]
+    _book(client, env["session_id"], slot_id, student_headers)
+
+    uploaded = client.post(
+        upload_url, headers=env["ta_headers"], json={"csv": csv_text}
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    import_body = uploaded.json()
+    assert import_body["uploaded_by_id"] == env["ta_id"]
+    assert import_body["rows"][0]["outcome"] == "applied"
+
+    for allowed_headers in (env["instructor_headers"], env["ta_headers"]):
+        detail = client.get(
+            f"{upload_url}/{import_body['id']}", headers=allowed_headers
+        )
+        assert detail.status_code == 200, detail.text
+        assert detail.json() == import_body
+        history = client.get(upload_url, headers=allowed_headers)
+        assert history.status_code == 200, history.text
+        assert history.json() == [import_body]
+
+    missing_detail = client.get(
+        f"{upload_url}/999999", headers=env["instructor_headers"]
+    )
+    assert_error_envelope(missing_detail, 404, "submission_import_not_found")
+    for blocked_headers, status_code, code in (
+        (student_headers, 403, "forbidden"),
+        (unassigned_ta_headers, 404, "session_not_found"),
+        (other_instructor_headers, 404, "session_not_found"),
+    ):
+        assert_error_envelope(
+            client.get(upload_url, headers=blocked_headers), status_code, code
+        )
+        assert_error_envelope(
+            client.get(
+                f"{upload_url}/{import_body['id']}",
+                headers=blocked_headers,
+            ),
+            status_code,
+            code,
+        )
+    assert_error_envelope(
+        client.get(upload_url), 401, "not_authenticated"
+    )
+    assert_error_envelope(
+        client.post(
+            upload_url,
+            headers=unassigned_ta_headers,
+            json={"csv": csv_text},
+        ),
+        404,
+        "session_not_found",
+    )
+    assert_error_envelope(
+        client.post(
+            upload_url,
+            headers=other_instructor_headers,
+            json={"csv": csv_text},
+        ),
+        404,
+        "session_not_found",
+    )
+
+
+def test_import_rejected_when_completed_but_history_remains_readable(
+    client, clock
+) -> None:
+    env = _bootstrap(client, clock)
+    upload_url = f"/api/v1/sessions/{env['session_id']}/submission-imports"
+    csv_text = "reg_no,submitted_at\n"
+    first = client.post(
+        upload_url, headers=env["instructor_headers"], json={"csv": csv_text}
+    )
+    assert first.status_code == 201, first.text
+    first_body = first.json()
+    assert first_body["summary"]["total"] == 0
+    assert first_body["rows"] == []
+
+    started = client.post(
+        f"/api/v1/sessions/{env['session_id']}/start",
+        headers=env["instructor_headers"],
+    )
+    assert started.status_code == 200, started.text
+    completed = client.post(
+        f"/api/v1/sessions/{env['session_id']}/complete",
+        headers=env["instructor_headers"],
+    )
+    assert completed.status_code == 200, completed.text
+
+    blocked = client.post(
+        upload_url, headers=env["instructor_headers"], json={"csv": csv_text}
+    )
+    assert_error_envelope(blocked, 409, "submission_import_not_allowed")
+    history = client.get(upload_url, headers=env["instructor_headers"])
+    assert history.status_code == 200, history.text
+    assert history.json() == [first_body]
+    detail = client.get(
+        f"{upload_url}/{first_body['id']}",
+        headers=env["instructor_headers"],
+    )
+    assert detail.status_code == 200, detail.text
+    assert detail.json() == first_body
+
+
+def test_import_accepts_plain_text_and_json_upload_shapes(
+    client, clock
+) -> None:
+    env = _bootstrap(client, clock)
+    student, student_headers = _register_student(client, "shapes")
+    slot_id = env["slots"][0]["id"]
+    _book(client, env["session_id"], slot_id, student_headers)
+    upload_url = f"/api/v1/sessions/{env['session_id']}/submission-imports"
+
+    plain = client.post(
+        upload_url,
+        headers={
+            **env["instructor_headers"],
+            "Content-Type": "text/csv",
+        },
+        content=(
+            "reg_no,submitted_at\n"
+            "FA23-BCS-Q11-SHAPES,2026-01-20T09:15:00Z\n"
+        ).encode("utf-8"),
+    )
+    assert plain.status_code == 201, plain.text
+    plain_body = plain.json()
+    assert plain_body["original_filename"] is None
+    assert plain_body["rows"][0]["outcome"] == "applied"
+    assert plain_body["rows"][0]["parsed_submitted_at"] == "2026-01-20T09:15:00Z"
+
+    as_json = client.post(
+        upload_url,
+        headers=env["instructor_headers"],
+        json={
+            "csv": (
+                "reg_no,submitted_at\n"
+                "FA23-BCS-Q11-SHAPES,2026-01-20T09:30:00Z\n"
+            )
+        },
+    )
+    assert as_json.status_code == 201, as_json.text
+    json_body = as_json.json()
+    assert json_body["original_filename"] is None
+    assert json_body["rows"][0]["outcome"] == "applied"
+    assert json_body["rows"][0]["parsed_submitted_at"] == "2026-01-20T09:30:00Z"
+
+    session = _read_session(client, env["session_id"], env["instructor_headers"])
+    slot = next(item for item in session["slots"] if item["id"] == slot_id)
+    assert slot["submission_time"] == "2026-01-20T09:30:00Z"
+
+    missing_file = client.post(
+        upload_url,
+        headers=env["instructor_headers"],
+        files={"other": ("x.txt", b"ignored", "text/plain")},
+    )
+    assert_error_envelope(
+        missing_file, 422, "invalid_submission_import_payload"
+    )
+    bad_json = client.post(
+        upload_url,
+        headers={
+            **env["instructor_headers"],
+            "Content-Type": "application/json",
+        },
+        content=b"{not json",
+    )
+    assert_error_envelope(bad_json, 422, "invalid_submission_import_payload")
+    missing_csv_json = client.post(
+        upload_url,
+        headers=env["instructor_headers"],
+        json={"not_csv": "x"},
+    )
+    assert_error_envelope(
+        missing_csv_json, 422, "invalid_submission_import_payload"
+    )
+    bad_utf8 = client.post(
+        upload_url,
+        headers={
+            **env["instructor_headers"],
+            "Content-Type": "text/csv",
+        },
+        content=b"\xff\xfe\xfa",
+    )
+    assert_error_envelope(bad_utf8, 422, "invalid_submission_import_payload")

@@ -3,7 +3,6 @@ from typing import Any
 import pytest
 
 from tests.test_submission_import import (
-    T0,
     _at,
     _bootstrap,
     _book,
@@ -336,4 +335,3 @@ def test_penalty_uses_submission_imported_after_draft_scoring_before_finalizatio
     assert evaluation["raw_weighted_score"] == 62.0
     assert evaluation["penalty_percent"] == 10.0
     assert evaluation["final_score"] == 55.8
-    assert T0.isoformat() == "2026-01-20T09:00:00+00:00"
