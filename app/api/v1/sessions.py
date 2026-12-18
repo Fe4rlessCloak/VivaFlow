@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy import select
 
 from app.api.deps import CurrentUser, DbSession, Now, require_roles
@@ -67,6 +67,8 @@ def create_session(
 def list_sessions(
     db: DbSession,
     current_user: CurrentUser,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
 ) -> list[SessionRead | PublicSessionRead]:
     role = Role(current_user.role)
     if role == Role.INSTRUCTOR:
@@ -74,6 +76,8 @@ def list_sessions(
             select(EvaluationSession)
             .where(EvaluationSession.instructor_id == current_user.id)
             .order_by(EvaluationSession.id)
+            .offset(offset)
+            .limit(limit)
         ).all()
         return [SessionRead.model_validate(session) for session in sessions]
 
@@ -85,6 +89,8 @@ def list_sessions(
             select(EvaluationSession)
             .where(EvaluationSession.id.in_(assigned_ids))
             .order_by(EvaluationSession.id)
+            .offset(offset)
+            .limit(limit)
         ).all()
         return [
             _ta_scoped_session_read(session, current_user.id)
@@ -95,6 +101,8 @@ def list_sessions(
         select(EvaluationSession)
         .where(EvaluationSession.status == SessionStatus.OPEN.value)
         .order_by(EvaluationSession.id)
+        .offset(offset)
+        .limit(limit)
     ).all()
     return [_public_session_read(session) for session in sessions]
 
