@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, Query
 from app.api.deps import DbSession, Now, require_roles
 from app.models.session import SessionStatus, Slot, SlotStatus
 from app.models.user import Role, User
+from app.schemas.evaluation import CompleteVivaRequest
 from app.schemas.queue import (
     LaneQueueRead,
     QueueEventRead,
@@ -14,6 +15,7 @@ from app.schemas.queue import (
 )
 from app.schemas.session import SlotRead
 from app.services import live_queue as queue_service
+from app.services.evaluations import ScoreInput
 
 router = APIRouter(prefix="/sessions", tags=["queue"])
 
@@ -96,13 +98,29 @@ def complete_viva(
     db: DbSession,
     now: Now,
     current_user: StaffUser,
+    payload: CompleteVivaRequest | None = None,
 ) -> SlotRead:
+    score_inputs: list[ScoreInput] | None = None
+    if payload is not None and payload.criterion_scores is not None:
+        score_inputs = [
+            ScoreInput(
+                criterion_id=item.criterion_id,
+                awarded_score=item.awarded_score,
+            )
+            for item in payload.criterion_scores
+        ]
     slot = queue_service.complete_slot(
         db,
         session_id=session_id,
         slot_id=slot_id,
         actor=current_user,
         now=now,
+        score_inputs=score_inputs,
+        feedback_notes=payload.feedback_notes if payload is not None else None,
+        feedback_provided=(
+            payload is not None
+            and "feedback_notes" in payload.model_fields_set
+        ),
     )
     return SlotRead.model_validate(slot)
 

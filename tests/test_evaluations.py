@@ -263,6 +263,7 @@ def _prepare_in_progress(
     rubric: list[tuple[str, float, float]] | None = None,
     suffix: str = "score",
     second_ta_suffix: str | None = None,
+    downstream_suffix: str | None = None,
 ):
     env = _bootstrap(
         client,
@@ -273,6 +274,22 @@ def _prepare_in_progress(
     student, student_headers = _register_student(client, suffix)
     slot_id = env["slots"][0]["id"]
     _book(client, env["session_id"], slot_id, student_headers)
+    downstream = None
+    if downstream_suffix is not None:
+        downstream_student, downstream_headers = _register_student(
+            client, downstream_suffix
+        )
+        _book(
+            client,
+            env["session_id"],
+            env["slots"][1]["id"],
+            downstream_headers,
+        )
+        downstream = {
+            "student": downstream_student,
+            "headers": downstream_headers,
+            "slot_id": env["slots"][1]["id"],
+        }
     _activate(client, env, clock)
     clock.current = _at(1)
     response = _check_in(
@@ -289,6 +306,7 @@ def _prepare_in_progress(
         student_headers=student_headers,
         slot_id=slot_id,
         slot=env["slots"][0],
+        downstream=downstream,
     )
     return env
 
@@ -423,6 +441,465 @@ def test_draft_scoring_validates_range_unknown_duplicate_and_numeric_values(
         (score["criterion_id"], score["awarded_score"])
         for score in body["criterion_scores"]
     ] == [(code_id, 6.0)]
+
+
+def test_complete_with_scores_finalizes_evaluation_calculates_weighted_total_and_ripples(
+    client, clock
+) -> None:
+    env = _prepare_in_progress(
+        client, clock, downstream_suffix="complete-b"
+    )
+    code_id = _criterion_id(env, "Code")
+    viva_id = _criterion_id(env, "Viva")
+    assert env["downstream"] is not None
+    downstream = env["downstream"]["student"]
+    downstream_headers = env["downstream"]["headers"]
+    second_slot_id = env["downstream"]["slot_id"]
+
+    clock.current = _at(20)
+    response = _complete(
+        client,
+        env["session_id"],
+        env["slot_id"],
+        env["ta_headers"],
+        {
+            "criterion_scores": [
+                {"criterion_id": code_id, "awarded_score": 8},
+                {"criterion_id": viva_id, "awarded_score": 5},
+            ],
+            "feedback_notes": "Strong answer",
+        },
+    )
+    assert response.status_code == 200, response.text
+    slot = response.json()
+    assert slot["id"] == env["slot_id"]
+    assert slot["status"] == "completed"
+    assert slot["actual_start"] == _iso(_at(2))
+    assert slot["actual_end"] == _iso(_at(20))
+
+    expected_scores = [
+        {
+            "criterion_id": code_id,
+            "title": "Code",
+            "max_score": 10.0,
+            "weight_percent": 40.0,
+            "display_order": 1,
+            "awarded_score": 8.0,
+        },
+        {
+            "criterion_id": viva_id,
+            "title": "Viva",
+            "max_score": 10.0,
+            "weight_percent": 60.0,
+            "display_order": 2,
+            "awarded_score": 5.0,
+        },
+    ]
+    for headers in (env["ta_headers"], env["instructor_headers"]):
+        staff_read = _get_staff_evaluation(
+            client, env["session_id"], env["slot_id"], headers
+        )
+        assert staff_read.status_code == 200, staff_read.text
+        staff_body = staff_read.json()
+        assert staff_body["session_id"] == env["session_id"]
+        assert staff_body["slot_id"] == env["slot_id"]
+        assert staff_body["evaluator_id"] == env["ta_id"]
+        assert staff_body["finalized"] is True
+        assert staff_body["finalized_at"] == _iso(_at(20))
+        assert staff_body["raw_weighted_score"] == 62.0
+        assert staff_body["penalty_percent"] == 0.0
+        assert staff_body["penalty_applied"] is False
+        assert staff_body["final_score"] == 62.0
+        assert staff_body["feedback_notes"] == "Strong answer"
+        assert staff_body["criterion_scores"] == expected_scores
+
+    student_read = _get_student_evaluation(
+        client, env["session_id"], env["student_headers"]
+    )
+    assert student_read.status_code == 200, student_read.text
+    student_body = student_read.json()
+    assert set(student_body) == {
+        "id",
+        "session_id",
+        "slot_id",
+        "raw_weighted_score",
+        "penalty_percent",
+        "penalty_applied",
+        "final_score",
+        "finalized_at",
+        "criterion_scores",
+    }
+    assert student_body["id"] == staff_body["id"]
+    assert student_body["session_id"] == env["session_id"]
+    assert student_body["slot_id"] == env["slot_id"]
+    assert student_body["raw_weighted_score"] == 62.0
+    assert student_body["penalty_percent"] == 0.0
+    assert student_body["penalty_applied"] is False
+    assert student_body["final_score"] == 62.0
+    assert student_body["finalized_at"] == _iso(_at(20))
+    assert student_body["criterion_scores"] == expected_scores
+    assert "feedback_notes" not in student_read.text
+    assert "Strong answer" not in student_read.text
+    assert "evaluator_id" not in student_read.text
+
+    queue = _lane_queue(
+        client, env["session_id"], env["lane_id"], env["ta_headers"]
+    )
+    assert queue["in_progress_slot_id"] is None
+    assert queue["next_unresolved_slot_id"] == second_slot_id
+    assert queue["slots"][0]["status"] == "completed"
+    assert queue["slots"][0]["actual_end"] == _iso(_at(20))
+    assert queue["slots"][1]["estimated_start"] == _iso(_at(20))
+
+    events = client.get(
+        f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}/queue-events",
+        headers=env["instructor_headers"],
+    )
+    assert events.status_code == 200, events.text
+    assert [
+        (event["event_type"], event["actor_id"], event["created_at"])
+        for event in events.json()
+    ] == [
+        ("check_in", env["student"]["id"], _iso(_at(1))),
+        ("start", env["ta_id"], _iso(_at(2))),
+        ("complete", env["ta_id"], _iso(_at(20))),
+    ]
+
+    repeat = _complete(
+        client, env["session_id"], env["slot_id"], env["ta_headers"]
+    )
+    assert_error_envelope(repeat, 409, "slot_not_in_progress")
+    after_repeat = _get_staff_evaluation(
+        client, env["session_id"], env["slot_id"], env["ta_headers"]
+    )
+    assert after_repeat.status_code == 200, after_repeat.text
+    assert after_repeat.json() == staff_body
+    assert downstream["id"] != env["student"]["id"]
+
+
+def test_complete_uses_saved_draft_with_payload_merge_and_feedback_fallback(
+    client, clock
+) -> None:
+    env = _prepare_in_progress(client, clock)
+    code_id = _criterion_id(env, "Code")
+    viva_id = _criterion_id(env, "Viva")
+    clock.current = _at(4)
+    saved = _save_draft(
+        client,
+        env["session_id"],
+        env["slot_id"],
+        env["ta_headers"],
+        {
+            "criterion_scores": [
+                {"criterion_id": code_id, "awarded_score": 7},
+                {"criterion_id": viva_id, "awarded_score": 5},
+            ],
+            "feedback_notes": "Draft feedback",
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    draft_id = saved.json()["id"]
+
+    clock.current = _at(12)
+    completed = _complete(
+        client,
+        env["session_id"],
+        env["slot_id"],
+        env["instructor_headers"],
+        {
+            "criterion_scores": [
+                {"criterion_id": code_id, "awarded_score": 8},
+            ],
+        },
+    )
+    assert completed.status_code == 200, completed.text
+    final = _get_staff_evaluation(
+        client, env["session_id"], env["slot_id"], env["instructor_headers"]
+    )
+    assert final.status_code == 200, final.text
+    body = final.json()
+    assert body["id"] == draft_id
+    assert body["finalized"] is True
+    assert body["finalized_at"] == _iso(_at(12))
+    assert body["evaluator_id"] == env["instructor_id"]
+    assert body["raw_weighted_score"] == 62.0
+    assert body["final_score"] == 62.0
+    assert body["feedback_notes"] == "Draft feedback"
+    assert [
+        (score["criterion_id"], score["awarded_score"])
+        for score in body["criterion_scores"]
+    ] == [(code_id, 8.0), (viva_id, 5.0)]
+
+
+def test_complete_without_body_uses_fully_saved_draft(client, clock) -> None:
+    env = _prepare_in_progress(client, clock)
+    code_id = _criterion_id(env, "Code")
+    viva_id = _criterion_id(env, "Viva")
+    saved = _save_draft(
+        client,
+        env["session_id"],
+        env["slot_id"],
+        env["ta_headers"],
+        {
+            "criterion_scores": [
+                {"criterion_id": code_id, "awarded_score": 8},
+                {"criterion_id": viva_id, "awarded_score": 5},
+            ],
+            "feedback_notes": "Saved draft feedback",
+        },
+    )
+    assert saved.status_code == 200, saved.text
+
+    clock.current = _at(18)
+    completed = _complete(
+        client, env["session_id"], env["slot_id"], env["ta_headers"]
+    )
+    assert completed.status_code == 200, completed.text
+    assert completed.json()["status"] == "completed"
+    assert completed.json()["actual_end"] == _iso(_at(18))
+
+    final = _get_staff_evaluation(
+        client, env["session_id"], env["slot_id"], env["ta_headers"]
+    )
+    assert final.status_code == 200, final.text
+    body = final.json()
+    assert body["finalized"] is True
+    assert body["finalized_at"] == _iso(_at(18))
+    assert body["raw_weighted_score"] == 62.0
+    assert body["final_score"] == 62.0
+    assert body["feedback_notes"] == "Saved draft feedback"
+    assert body["evaluator_id"] == env["ta_id"]
+
+
+def test_failed_complete_is_atomic_and_leaves_draft_queue_and_etas_unchanged(
+    client, clock
+) -> None:
+    env = _bootstrap(client, clock)
+    code_id = _criterion_id(env, "Code")
+    viva_id = _criterion_id(env, "Viva")
+    student, student_headers = _register_student(client, "atomic-a")
+    downstream, downstream_headers = _register_student(client, "atomic-b")
+    first_slot_id = env["slots"][0]["id"]
+    second_slot_id = env["slots"][1]["id"]
+    _book(client, env["session_id"], first_slot_id, student_headers)
+    _book(client, env["session_id"], second_slot_id, downstream_headers)
+    _activate(client, env, clock)
+    clock.current = _at(1)
+    assert (
+        _check_in(client, env["session_id"], first_slot_id, student_headers)
+        .status_code
+        == 200
+    )
+    clock.current = _at(2)
+    assert (
+        _start(client, env["session_id"], first_slot_id, env["ta_headers"])
+        .status_code
+        == 200
+    )
+    clock.current = _at(5)
+    saved = _save_draft(
+        client,
+        env["session_id"],
+        first_slot_id,
+        env["ta_headers"],
+        {
+            "criterion_scores": [
+                {"criterion_id": code_id, "awarded_score": 6}
+            ],
+            "feedback_notes": "Draft before failure",
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    draft_before = saved.json()
+
+    queue_before = _lane_queue(
+        client, env["session_id"], env["lane_id"], env["ta_headers"]
+    )
+    events_url = (
+        f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}/queue-events"
+    )
+    events_before = client.get(events_url, headers=env["ta_headers"]).json()
+    etas_before = {
+        slot["id"]: slot["estimated_start"] for slot in queue_before["slots"]
+    }
+    assert queue_before["slots"][0]["status"] == "in_progress"
+    assert queue_before["slots"][0]["actual_end"] is None
+
+    def assert_unchanged() -> None:
+        staff_eval = _get_staff_evaluation(
+            client, env["session_id"], first_slot_id, env["ta_headers"]
+        )
+        assert staff_eval.status_code == 200, staff_eval.text
+        assert staff_eval.json() == draft_before
+        queue = _lane_queue(
+            client, env["session_id"], env["lane_id"], env["ta_headers"]
+        )
+        assert queue["in_progress_slot_id"] == first_slot_id
+        assert queue["next_unresolved_slot_id"] == first_slot_id
+        assert queue["slots"][0]["status"] == "in_progress"
+        assert queue["slots"][0]["actual_end"] is None
+        assert {
+            slot["id"]: slot["estimated_start"] for slot in queue["slots"]
+        } == etas_before
+        assert client.get(events_url, headers=env["ta_headers"]).json() == (
+            events_before
+        )
+
+    incomplete_no_body = _complete(
+        client, env["session_id"], first_slot_id, env["ta_headers"]
+    )
+    error = assert_error_envelope(
+        incomplete_no_body, 409, "incomplete_evaluation"
+    )
+    assert error["details"] == {"missing_criterion_ids": [viva_id]}
+    assert_unchanged()
+
+    incomplete_payload = _complete(
+        client,
+        env["session_id"],
+        first_slot_id,
+        env["ta_headers"],
+        {
+            "criterion_scores": [
+                {"criterion_id": code_id, "awarded_score": 8}
+            ]
+        },
+    )
+    error = assert_error_envelope(
+        incomplete_payload, 409, "incomplete_evaluation"
+    )
+    assert error["details"] == {"missing_criterion_ids": [viva_id]}
+    assert_unchanged()
+
+    out_of_range = _complete(
+        client,
+        env["session_id"],
+        first_slot_id,
+        env["ta_headers"],
+        {
+            "criterion_scores": [
+                {"criterion_id": viva_id, "awarded_score": 10.01}
+            ]
+        },
+    )
+    assert_error_envelope(out_of_range, 422, "criterion_score_out_of_range")
+    assert_unchanged()
+
+    unknown = _complete(
+        client,
+        env["session_id"],
+        first_slot_id,
+        env["ta_headers"],
+        {
+            "criterion_scores": [
+                {"criterion_id": 999999, "awarded_score": 5}
+            ]
+        },
+    )
+    assert_error_envelope(unknown, 422, "unknown_rubric_criterion")
+    assert_unchanged()
+
+    duplicate = _complete(
+        client,
+        env["session_id"],
+        first_slot_id,
+        env["ta_headers"],
+        {
+            "criterion_scores": [
+                {"criterion_id": viva_id, "awarded_score": 4},
+                {"criterion_id": viva_id, "awarded_score": 5},
+            ]
+        },
+    )
+    assert_error_envelope(duplicate, 422, "duplicate_criterion_score")
+    assert_unchanged()
+
+    non_numeric = _complete(
+        client,
+        env["session_id"],
+        first_slot_id,
+        env["ta_headers"],
+        {
+            "criterion_scores": [
+                {"criterion_id": viva_id, "awarded_score": "five"}
+            ]
+        },
+    )
+    assert_error_envelope(non_numeric, 422, "validation_error")
+    assert_unchanged()
+
+    clock.current = _at(20)
+    completed = _complete(
+        client,
+        env["session_id"],
+        first_slot_id,
+        env["ta_headers"],
+        {
+            "criterion_scores": [
+                {"criterion_id": viva_id, "awarded_score": 5}
+            ]
+        },
+    )
+    assert completed.status_code == 200, completed.text
+    assert completed.json()["status"] == "completed"
+    assert completed.json()["actual_end"] == _iso(_at(20))
+    final = _get_staff_evaluation(
+        client, env["session_id"], first_slot_id, env["ta_headers"]
+    )
+    assert final.status_code == 200, final.text
+    body = final.json()
+    assert body["id"] == draft_before["id"]
+    assert body["finalized"] is True
+    assert body["finalized_at"] == _iso(_at(20))
+    assert body["raw_weighted_score"] == 54.0
+    assert body["final_score"] == 54.0
+    assert body["feedback_notes"] == "Draft before failure"
+    assert {
+        score["criterion_id"]: score["awarded_score"]
+        for score in body["criterion_scores"]
+    } == {code_id: 6.0, viva_id: 5.0}
+    queue_after = _lane_queue(
+        client, env["session_id"], env["lane_id"], env["ta_headers"]
+    )
+    assert queue_after["slots"][0]["status"] == "completed"
+    assert queue_after["slots"][1]["estimated_start"] == _iso(_at(20))
+    events_after = client.get(events_url, headers=env["ta_headers"]).json()
+    assert len(events_after) == len(events_before) + 1
+    assert events_after[-1]["event_type"] == "complete"
+    assert downstream["id"] != student["id"]
+
+
+def test_weighted_score_rounds_half_up_to_two_decimals(client, clock) -> None:
+    env = _prepare_in_progress(
+        client, clock, rubric=[("Precision", 32, 100)]
+    )
+    precision_id = _criterion_id(env, "Precision")
+    completed = _complete(
+        client,
+        env["session_id"],
+        env["slot_id"],
+        env["ta_headers"],
+        {
+            "criterion_scores": [
+                {"criterion_id": precision_id, "awarded_score": 1}
+            ],
+            "feedback_notes": "One out of thirty-two",
+        },
+    )
+    assert completed.status_code == 200, completed.text
+    staff_read = _get_staff_evaluation(
+        client, env["session_id"], env["slot_id"], env["ta_headers"]
+    )
+    assert staff_read.status_code == 200, staff_read.text
+    staff_body = staff_read.json()
+    assert staff_body["raw_weighted_score"] == 3.13
+    assert staff_body["final_score"] == 3.13
+    student_read = _get_student_evaluation(
+        client, env["session_id"], env["student_headers"]
+    )
+    assert student_read.status_code == 200, student_read.text
+    assert student_read.json()["raw_weighted_score"] == 3.13
+    assert student_read.json()["final_score"] == 3.13
 
 
 def test_draft_scores_and_feedback_can_be_saved_and_updated_before_finalization(
