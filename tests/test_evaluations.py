@@ -301,6 +301,130 @@ def _criterion_id(env: dict[str, Any], title: str) -> int:
     )
 
 
+def test_draft_scoring_validates_range_unknown_duplicate_and_numeric_values(
+    client, clock
+) -> None:
+    env = _prepare_in_progress(client, clock)
+    code_id = _criterion_id(env, "Code")
+    viva_id = _criterion_id(env, "Viva")
+    url = (
+        f"/api/v1/sessions/{env['session_id']}/slots/{env['slot_id']}/evaluation"
+    )
+
+    def attempt(payload: dict[str, Any]):
+        return client.put(url, headers=env["ta_headers"], json=payload)
+
+    too_high = attempt(
+        {
+            "criterion_scores": [
+                {"criterion_id": code_id, "awarded_score": 10.01}
+            ]
+        }
+    )
+    error = assert_error_envelope(
+        too_high, 422, "criterion_score_out_of_range"
+    )
+    assert error["details"]["criterion_id"] == code_id
+    assert error["details"]["max_score"] == 10.0
+
+    negative = attempt(
+        {
+            "criterion_scores": [
+                {"criterion_id": code_id, "awarded_score": -0.5}
+            ]
+        }
+    )
+    assert_error_envelope(negative, 422, "criterion_score_out_of_range")
+
+    unknown = attempt(
+        {
+            "criterion_scores": [
+                {"criterion_id": 999999, "awarded_score": 5}
+            ]
+        }
+    )
+    error = assert_error_envelope(unknown, 422, "unknown_rubric_criterion")
+    assert error["details"] == {"criterion_id": 999999}
+
+    duplicate = attempt(
+        {
+            "criterion_scores": [
+                {"criterion_id": viva_id, "awarded_score": 4},
+                {"criterion_id": viva_id, "awarded_score": 5},
+            ]
+        }
+    )
+    error = assert_error_envelope(
+        duplicate, 422, "duplicate_criterion_score"
+    )
+    assert error["details"] == {"criterion_id": viva_id}
+
+    for non_numeric in ("8", None, True, [8]):
+        response = attempt(
+            {
+                "criterion_scores": [
+                    {"criterion_id": code_id, "awarded_score": non_numeric}
+                ]
+            }
+        )
+        assert_error_envelope(response, 422, "validation_error")
+
+    for non_finite in ("NaN", "Infinity", "-Infinity"):
+        response = client.put(
+            url,
+            headers={**env["ta_headers"], "Content-Type": "application/json"},
+            content=(
+                '{"criterion_scores": [{"criterion_id": '
+                f"{code_id}, "
+                f'"awarded_score": {non_finite}' "}]}"
+            ),
+        )
+        assert_error_envelope(response, 422, "validation_error")
+
+    no_evaluation = _get_staff_evaluation(
+        client, env["session_id"], env["slot_id"], env["ta_headers"]
+    )
+    assert_error_envelope(no_evaluation, 404, "evaluation_not_found")
+
+    saved = _save_draft(
+        client,
+        env["session_id"],
+        env["slot_id"],
+        env["ta_headers"],
+        {
+            "criterion_scores": [
+                {"criterion_id": code_id, "awarded_score": 6}
+            ],
+            "feedback_notes": "Keep me",
+        },
+    )
+    assert saved.status_code == 200, saved.text
+
+    failed_update = attempt(
+        {
+            "criterion_scores": [
+                {"criterion_id": code_id, "awarded_score": 6},
+                {"criterion_id": viva_id, "awarded_score": 11},
+            ],
+            "feedback_notes": "Should not persist",
+        }
+    )
+    assert_error_envelope(
+        failed_update, 422, "criterion_score_out_of_range"
+    )
+
+    unchanged = _get_staff_evaluation(
+        client, env["session_id"], env["slot_id"], env["ta_headers"]
+    )
+    assert unchanged.status_code == 200, unchanged.text
+    body = unchanged.json()
+    assert body["feedback_notes"] == "Keep me"
+    assert [
+        (score["criterion_id"], score["awarded_score"])
+        for score in body["criterion_scores"]
+    ] == [(code_id, 6.0)]
+
+
 def test_draft_scores_and_feedback_can_be_saved_and_updated_before_finalization(
     client, clock
 ) -> None:
