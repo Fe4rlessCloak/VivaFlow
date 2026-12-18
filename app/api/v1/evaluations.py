@@ -1,13 +1,15 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 
 from app.api.deps import DbSession, Now, require_roles
 from app.models.user import Role, User
 from app.schemas.evaluation import (
     CompleteVivaRequest,
     CriterionScoreRead,
+    EvaluationCorrectionRequest,
     EvaluationDraftUpdate,
+    ScoreAuditLogRead,
     StaffEvaluationRead,
     StudentEvaluationRead,
 )
@@ -18,10 +20,16 @@ router = APIRouter(prefix="/sessions", tags=["evaluations"])
 
 StudentUser = Annotated[User, Depends(require_roles(Role.STUDENT))]
 StaffUser = Annotated[User, Depends(require_roles(Role.TA, Role.INSTRUCTOR))]
+InstructorUser = Annotated[User, Depends(require_roles(Role.INSTRUCTOR))]
 
 
 def score_inputs_from_payload(
-    payload: EvaluationDraftUpdate | CompleteVivaRequest | None,
+    payload: (
+        EvaluationDraftUpdate
+        | EvaluationCorrectionRequest
+        | CompleteVivaRequest
+        | None
+    ),
 ) -> list[ScoreInput] | None:
     if (
         payload is None
@@ -64,6 +72,7 @@ def _staff_read(detail: EvaluationDetail) -> StaffEvaluationRead:
         ),
         penalty_percent=float(evaluation.penalty_percent),
         penalty_applied=evaluation.penalty_applied,
+        penalty_overridden=evaluation.penalty_overridden,
         final_score=(
             float(evaluation.final_score)
             if evaluation.final_score is not None
@@ -128,6 +137,57 @@ def save_draft_evaluation(
         feedback_provided="feedback_notes" in payload.model_fields_set,
     )
     return _staff_read(detail)
+
+
+@router.post(
+    "/{session_id}/slots/{slot_id}/evaluation/corrections",
+    response_model=StaffEvaluationRead,
+)
+def correct_finalized_evaluation(
+    session_id: int,
+    slot_id: int,
+    payload: EvaluationCorrectionRequest,
+    db: DbSession,
+    now: Now,
+    current_user: InstructorUser,
+) -> StaffEvaluationRead:
+    detail = evaluation_service.correct_finalized_evaluation(
+        db,
+        session_id=session_id,
+        slot_id=slot_id,
+        actor=current_user,
+        now=now,
+        reason=payload.reason,
+        criterion_scores=score_inputs_from_payload(payload),
+        feedback_notes=payload.feedback_notes,
+        feedback_provided="feedback_notes" in payload.model_fields_set,
+        penalty_percent=payload.penalty_percent,
+        penalty_provided="penalty_percent" in payload.model_fields_set,
+    )
+    return _staff_read(detail)
+
+
+@router.get(
+    "/{session_id}/slots/{slot_id}/evaluation/audit-logs",
+    response_model=list[ScoreAuditLogRead],
+)
+def read_score_audit_logs(
+    session_id: int,
+    slot_id: int,
+    db: DbSession,
+    current_user: StaffUser,
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> list[ScoreAuditLogRead]:
+    entries = evaluation_service.list_score_audit_logs(
+        db,
+        session_id=session_id,
+        slot_id=slot_id,
+        user=current_user,
+        limit=limit,
+        offset=offset,
+    )
+    return [ScoreAuditLogRead.model_validate(entry) for entry in entries]
 
 
 @router.get(

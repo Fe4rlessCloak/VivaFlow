@@ -6,7 +6,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
-from app.models.evaluation import CriterionScore, Evaluation
+from app.models.evaluation import (
+    CriterionScore,
+    Evaluation,
+    ScoreAuditField,
+    ScoreAuditLog,
+)
 from app.models.session import (
     EvaluationSession,
     RubricCriterion,
@@ -14,7 +19,7 @@ from app.models.session import (
     Slot,
     SlotStatus,
 )
-from app.models.user import User
+from app.models.user import Role, User
 from app.services.live_queue import (
     booking_not_found,
     resolve_staff_slot_context,
@@ -24,10 +29,12 @@ from app.services.live_queue import (
     slot_not_in_progress,
 )
 from app.services.scoring import (
+    HUNDRED,
     ZERO,
     compute_final_score,
     compute_weighted_raw_score,
     quantize_awarded_score,
+    round_score,
     select_late_penalty_percent,
 )
 
@@ -61,6 +68,14 @@ def evaluation_already_finalized() -> AppError:
         409,
         "evaluation_already_finalized",
         "Evaluation is already finalized and cannot be edited as a draft.",
+    )
+
+
+def evaluation_not_finalized() -> AppError:
+    return AppError(
+        409,
+        "evaluation_not_finalized",
+        "Only a finalized Evaluation can be corrected through this endpoint.",
     )
 
 
@@ -423,6 +438,313 @@ def get_staff_evaluation(
     if evaluation is None:
         raise evaluation_not_found()
     return _load_detail(db, evaluation, session, slot)
+
+
+def _audit_number(value: Decimal | None) -> float | None:
+    return float(value) if value is not None else None
+
+
+def _resolve_owner_slot(
+    db: Session,
+    *,
+    session_id: int,
+    slot_id: int,
+    actor: User,
+) -> tuple[EvaluationSession, Slot]:
+    session = db.get(EvaluationSession, session_id)
+    if session is None:
+        raise session_not_found()
+    if Role(actor.role) != Role.INSTRUCTOR:
+        raise AppError(
+            403,
+            "forbidden",
+            "You do not have permission to perform this action.",
+        )
+    if session.instructor_id != actor.id:
+        raise session_not_found()
+    slot = db.scalar(
+        select(Slot).where(
+            Slot.id == slot_id,
+            Slot.session_id == session.id,
+        )
+    )
+    if slot is None:
+        raise slot_not_found()
+    return session, slot
+
+
+def correct_finalized_evaluation(
+    db: Session,
+    *,
+    session_id: int,
+    slot_id: int,
+    actor: User,
+    now: datetime,
+    reason: str,
+    criterion_scores: list[ScoreInput] | None,
+    feedback_notes: str | None,
+    feedback_provided: bool,
+    penalty_percent: Decimal | None,
+    penalty_provided: bool,
+) -> EvaluationDetail:
+    session, slot = _resolve_owner_slot(
+        db, session_id=session_id, slot_id=slot_id, actor=actor
+    )
+    evaluation = db.scalar(
+        select(Evaluation)
+        .where(Evaluation.slot_id == slot.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if evaluation is None:
+        raise evaluation_not_found()
+    if evaluation.finalized_at is None:
+        raise evaluation_not_finalized()
+
+    criteria = _load_criteria(db, session.id)
+    criteria_by_id = {criterion.id: criterion for criterion in criteria}
+    existing_scores = {
+        score.criterion_id: score
+        for score in db.scalars(
+            select(CriterionScore).where(
+                CriterionScore.evaluation_id == evaluation.id
+            )
+        ).all()
+    }
+    old_scores: dict[int, Decimal] = {}
+    for criterion_id, score in existing_scores.items():
+        criterion = criteria_by_id.get(criterion_id)
+        if criterion is None:
+            continue
+        value = score.awarded_score
+        if value < ZERO or value > criterion.max_score:
+            raise criterion_score_out_of_range(
+                criterion_id, value, criterion.max_score
+            )
+        old_scores[criterion_id] = quantize_awarded_score(value)
+
+    incoming = _validate_score_entries(
+        criteria_by_id, criterion_scores or []
+    )
+    merged = dict(old_scores)
+    merged.update(incoming)
+    if criterion_scores is not None:
+        missing = [
+            criterion.id
+            for criterion in criteria
+            if criterion.id not in merged
+        ]
+        if missing:
+            raise incomplete_evaluation(missing)
+
+    new_penalty: Decimal | None = None
+    if penalty_provided:
+        assert penalty_percent is not None
+        if not penalty_percent.is_finite():
+            raise AppError(
+                422,
+                "invalid_penalty_percent",
+                "penalty_percent must be a finite number between 0 and 100.",
+            )
+        if penalty_percent < ZERO or penalty_percent > HUNDRED:
+            raise AppError(
+                422,
+                "invalid_penalty_percent",
+                "penalty_percent must be between 0 and 100.",
+            )
+        new_penalty = round_score(penalty_percent)
+
+    old_raw = evaluation.raw_weighted_score
+    old_penalty = evaluation.penalty_percent
+    old_final = evaluation.final_score
+    old_feedback = evaluation.feedback_notes
+
+    criterion_audits: list[tuple[int, Decimal | None, Decimal]] = []
+    for criterion in criteria:
+        if criterion.id not in incoming:
+            continue
+        previous = old_scores.get(criterion.id)
+        updated = incoming[criterion.id]
+        if previous == updated:
+            continue
+        criterion_audits.append((criterion.id, previous, updated))
+        merged[criterion.id] = updated
+
+    score_changed = bool(criterion_audits)
+    feedback_changed = (
+        feedback_provided and feedback_notes != old_feedback
+    )
+    penalty_changed = (
+        penalty_provided
+        and new_penalty is not None
+        and new_penalty != old_penalty
+    )
+
+    new_raw = old_raw
+    if score_changed:
+        new_raw = compute_weighted_raw_score(
+            [
+                (
+                    merged[criterion.id],
+                    criterion.max_score,
+                    criterion.weight_percent,
+                )
+                for criterion in criteria
+            ]
+        )
+    raw_changed = score_changed and new_raw != old_raw
+
+    new_final = old_final
+    if score_changed or penalty_changed:
+        effective_raw = (
+            new_raw if new_raw is not None else old_raw
+        )
+        if effective_raw is None:
+            effective_raw = compute_weighted_raw_score(
+                [
+                    (
+                        old_scores[criterion.id],
+                        criterion.max_score,
+                        criterion.weight_percent,
+                    )
+                    for criterion in criteria
+                ]
+            )
+        effective_penalty = (
+            new_penalty if new_penalty is not None else old_penalty
+        )
+        new_final = compute_final_score(
+            effective_raw, effective_penalty
+        )
+    final_changed = new_final != old_final
+
+    if not (
+        score_changed
+        or feedback_changed
+        or penalty_changed
+        or raw_changed
+        or final_changed
+    ):
+        return _load_detail(db, evaluation, session, slot)
+
+    for criterion_id, _, updated in criterion_audits:
+        score_row = existing_scores.get(criterion_id)
+        if score_row is not None:
+            score_row.awarded_score = updated
+            score_row.updated_at = now
+        else:
+            db.add(
+                CriterionScore(
+                    evaluation_id=evaluation.id,
+                    criterion_id=criterion_id,
+                    awarded_score=updated,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+    if raw_changed:
+        evaluation.raw_weighted_score = new_raw
+    if feedback_changed:
+        evaluation.feedback_notes = feedback_notes
+    if penalty_changed:
+        assert new_penalty is not None
+        evaluation.penalty_percent = new_penalty
+        evaluation.penalty_applied = new_penalty > ZERO
+        evaluation.penalty_overridden = True
+    if final_changed:
+        evaluation.final_score = new_final
+    evaluation.updated_at = now
+
+    audit_entries: list[dict[str, object]] = []
+    for criterion_id, previous, updated in criterion_audits:
+        audit_entries.append(
+            {
+                "field": ScoreAuditField.CRITERION_SCORE.value,
+                "criterion_id": criterion_id,
+                "previous_value": _audit_number(previous),
+                "new_value": _audit_number(updated),
+            }
+        )
+    if feedback_changed:
+        audit_entries.append(
+            {
+                "field": ScoreAuditField.FEEDBACK_NOTES.value,
+                "criterion_id": None,
+                "previous_value": old_feedback,
+                "new_value": feedback_notes,
+            }
+        )
+    if penalty_changed:
+        audit_entries.append(
+            {
+                "field": ScoreAuditField.PENALTY_PERCENT.value,
+                "criterion_id": None,
+                "previous_value": _audit_number(old_penalty),
+                "new_value": _audit_number(new_penalty),
+            }
+        )
+    if raw_changed:
+        audit_entries.append(
+            {
+                "field": ScoreAuditField.RAW_WEIGHTED_SCORE.value,
+                "criterion_id": None,
+                "previous_value": _audit_number(old_raw),
+                "new_value": _audit_number(new_raw),
+            }
+        )
+    if final_changed:
+        audit_entries.append(
+            {
+                "field": ScoreAuditField.FINAL_SCORE.value,
+                "criterion_id": None,
+                "previous_value": _audit_number(old_final),
+                "new_value": _audit_number(new_final),
+            }
+        )
+    for entry in audit_entries:
+        db.add(
+            ScoreAuditLog(
+                evaluation_id=evaluation.id,
+                changed_by_id=actor.id,
+                field=str(entry["field"]),
+                criterion_id=entry["criterion_id"],
+                previous_value=entry["previous_value"],
+                new_value=entry["new_value"],
+                reason=reason,
+                changed_at=now,
+            )
+        )
+    db.commit()
+    db.refresh(evaluation)
+    return _load_detail(db, evaluation, session, slot)
+
+
+def list_score_audit_logs(
+    db: Session,
+    *,
+    session_id: int,
+    slot_id: int,
+    user: User,
+    limit: int = 100,
+    offset: int = 0,
+) -> list[ScoreAuditLog]:
+    session, _, slot = resolve_staff_slot_context(
+        db, session_id=session_id, slot_id=slot_id, user=user
+    )
+    evaluation = db.scalar(
+        select(Evaluation).where(Evaluation.slot_id == slot.id)
+    )
+    if evaluation is None:
+        raise evaluation_not_found()
+    return list(
+        db.scalars(
+            select(ScoreAuditLog)
+            .where(ScoreAuditLog.evaluation_id == evaluation.id)
+            .order_by(ScoreAuditLog.changed_at, ScoreAuditLog.id)
+            .offset(offset)
+            .limit(limit)
+        ).all()
+    )
 
 
 def get_student_evaluation(
