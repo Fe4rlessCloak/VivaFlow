@@ -890,3 +890,177 @@ def test_ta_consistency_empty_active_session_returns_nulls_not_flagged(
         }
         for criterion in env["criteria"]
     ]
+
+
+def test_ta_consistency_view_math_and_strict_15pp_threshold(client, clock) -> None:
+    env = _bootstrap(
+        client,
+        clock,
+        rubric=[("Design", 10, 50), ("Code", 10, 50)],
+        ta_suffixes=["one", "two", "three"],
+    )
+    lane_a, lane_b, lane_c = env["lanes"]
+    students = {
+        "a1": _register_student(client, "a1"),
+        "a2": _register_student(client, "a2"),
+        "b1": _register_student(client, "b1"),
+        "b2": _register_student(client, "b2"),
+    }
+    _book(client, env["session_id"], lane_a["slots"][0]["id"], students["a1"][1])
+    _book(client, env["session_id"], lane_a["slots"][1]["id"], students["a2"][1])
+    _book(client, env["session_id"], lane_b["slots"][0]["id"], students["b1"][1])
+    _book(client, env["session_id"], lane_b["slots"][1]["id"], students["b2"][1])
+
+    _activate(client, env, clock)
+    _check_in(client, env["session_id"], lane_a["slots"][0]["id"], students["a1"][1], clock, at_minutes=1)
+    _check_in(client, env["session_id"], lane_b["slots"][0]["id"], students["b1"][1], clock, at_minutes=1)
+    _start(client, env["session_id"], lane_a["slots"][0]["id"], lane_a["ta_headers"], clock, at_minutes=2)
+    _start(client, env["session_id"], lane_b["slots"][0]["id"], lane_b["ta_headers"], clock, at_minutes=3)
+    _complete(
+        client, env["session_id"], lane_a["slots"][0]["id"], lane_a["ta_headers"], clock,
+        at_minutes=8, criterion_scores=_scores(env, {"Design": 8, "Code": 9}),
+    )
+    _complete(
+        client, env["session_id"], lane_b["slots"][0]["id"], lane_b["ta_headers"], clock,
+        at_minutes=9, criterion_scores=_scores(env, {"Design": 5, "Code": 5}),
+    )
+    _check_in(client, env["session_id"], lane_a["slots"][1]["id"], students["a2"][1], clock, at_minutes=15)
+    _check_in(client, env["session_id"], lane_b["slots"][1]["id"], students["b2"][1], clock, at_minutes=15)
+    _start(client, env["session_id"], lane_a["slots"][1]["id"], lane_a["ta_headers"], clock, at_minutes=16)
+    _start(client, env["session_id"], lane_b["slots"][1]["id"], lane_b["ta_headers"], clock, at_minutes=17)
+    _complete(
+        client, env["session_id"], lane_a["slots"][1]["id"], lane_a["ta_headers"], clock,
+        at_minutes=26, criterion_scores=_scores(env, {"Design": 8, "Code": 7}),
+    )
+    _complete(
+        client, env["session_id"], lane_b["slots"][1]["id"], lane_b["ta_headers"], clock,
+        at_minutes=27, criterion_scores=_scores(env, {"Design": 5, "Code": 4}),
+    )
+    _complete_session(client, env, clock, at_minutes=30)
+
+    response = client.get(
+        f"/api/v1/sessions/{env['session_id']}/analytics/ta-consistency",
+        headers=env["instructor_headers"],
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+
+    assert body["status"] == "completed"
+    assert body["informational_only"] is True
+    assert "Informational only" in body["note"]
+    assert body["threshold_percentage_points"] == 15.0
+    assert body["session_mean_final_score"] == 63.75
+    assert body["overall_by_ta"] == [
+        {
+            "ta_id": lane_a["ta_id"],
+            "ta_full_name": "TA One",
+            "lane_id": lane_a["id"],
+            "lane_order": 1,
+            "evaluation_count": 2,
+            "average_final_score": 80.0,
+            "deviation_percentage_points": 16.25,
+            "flagged": True,
+        },
+        {
+            "ta_id": lane_b["ta_id"],
+            "ta_full_name": "TA Two",
+            "lane_id": lane_b["id"],
+            "lane_order": 2,
+            "evaluation_count": 2,
+            "average_final_score": 47.5,
+            "deviation_percentage_points": -16.25,
+            "flagged": True,
+        },
+        {
+            "ta_id": lane_c["ta_id"],
+            "ta_full_name": "TA Three",
+            "lane_id": lane_c["id"],
+            "lane_order": 3,
+            "evaluation_count": 0,
+            "average_final_score": None,
+            "deviation_percentage_points": None,
+            "flagged": False,
+        },
+    ]
+    assert body["criteria"] == [
+        {
+            "criterion_id": env["criteria"][0]["id"],
+            "title": "Design",
+            "max_score": 10.0,
+            "weight_percent": 50.0,
+            "display_order": 1,
+            "session_mean_awarded_percent": 65.0,
+            "by_ta": [
+                {
+                    "ta_id": lane_a["ta_id"],
+                    "ta_full_name": "TA One",
+                    "lane_id": lane_a["id"],
+                    "lane_order": 1,
+                    "evaluation_count": 2,
+                    "average_awarded_percent": 80.0,
+                    "deviation_percentage_points": 15.0,
+                    "flagged": False,
+                },
+                {
+                    "ta_id": lane_b["ta_id"],
+                    "ta_full_name": "TA Two",
+                    "lane_id": lane_b["id"],
+                    "lane_order": 2,
+                    "evaluation_count": 2,
+                    "average_awarded_percent": 50.0,
+                    "deviation_percentage_points": -15.0,
+                    "flagged": False,
+                },
+                {
+                    "ta_id": lane_c["ta_id"],
+                    "ta_full_name": "TA Three",
+                    "lane_id": lane_c["id"],
+                    "lane_order": 3,
+                    "evaluation_count": 0,
+                    "average_awarded_percent": None,
+                    "deviation_percentage_points": None,
+                    "flagged": False,
+                },
+            ],
+        },
+        {
+            "criterion_id": env["criteria"][1]["id"],
+            "title": "Code",
+            "max_score": 10.0,
+            "weight_percent": 50.0,
+            "display_order": 2,
+            "session_mean_awarded_percent": 62.5,
+            "by_ta": [
+                {
+                    "ta_id": lane_a["ta_id"],
+                    "ta_full_name": "TA One",
+                    "lane_id": lane_a["id"],
+                    "lane_order": 1,
+                    "evaluation_count": 2,
+                    "average_awarded_percent": 80.0,
+                    "deviation_percentage_points": 17.5,
+                    "flagged": True,
+                },
+                {
+                    "ta_id": lane_b["ta_id"],
+                    "ta_full_name": "TA Two",
+                    "lane_id": lane_b["id"],
+                    "lane_order": 2,
+                    "evaluation_count": 2,
+                    "average_awarded_percent": 45.0,
+                    "deviation_percentage_points": -17.5,
+                    "flagged": True,
+                },
+                {
+                    "ta_id": lane_c["ta_id"],
+                    "ta_full_name": "TA Three",
+                    "lane_id": lane_c["id"],
+                    "lane_order": 3,
+                    "evaluation_count": 0,
+                    "average_awarded_percent": None,
+                    "deviation_percentage_points": None,
+                    "flagged": False,
+                },
+            ],
+        },
+    ]
