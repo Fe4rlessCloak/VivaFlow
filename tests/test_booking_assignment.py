@@ -179,3 +179,62 @@ def test_student_browses_open_sessions_with_free_slots_and_lane_ta_identity(
     )
     assert detail.status_code == 200, detail.text
     assert detail.json() == body
+
+
+def test_student_books_one_free_slot_and_second_booking_in_session_is_rejected(
+    client, clock
+) -> None:
+    instructor_headers = _setup_instructor(client, clock)
+    session = _create_open_session(client, clock, instructor_headers)
+    student, student_headers = _register_and_login_student(client, "book")
+    slot_ids = _free_slot_ids(client, student_headers, session["id"])
+    first_slot_id, second_slot_id = slot_ids[0], slot_ids[1]
+
+    booked = client.post(
+        f"/api/v1/sessions/{session['id']}/slots/{first_slot_id}/book",
+        headers=student_headers,
+    )
+
+    assert booked.status_code == 200, booked.text
+    body = booked.json()
+    assert body["id"] == first_slot_id
+    assert body["session_id"] == session["id"]
+    assert body["student_id"] == student["id"]
+    assert body["status"] == "waiting"
+    assert body["requeue_count"] == 0
+    assert body["check_in_time"] is None
+    assert body["actual_start"] is None
+    assert body["actual_end"] is None
+    assert body["estimated_start"] == body["scheduled_start"]
+
+    after_booking = client.get(
+        f"/api/v1/sessions/{session['id']}", headers=student_headers
+    )
+    assert after_booking.status_code == 200
+    remaining_ids = [slot["id"] for slot in after_booking.json()["slots"]]
+    assert first_slot_id not in remaining_ids
+    assert second_slot_id in remaining_ids
+    assert len(remaining_ids) == len(slot_ids) - 1
+    assert all(
+        slot["status"] == "open" for slot in after_booking.json()["slots"]
+    )
+
+    second = client.post(
+        f"/api/v1/sessions/{session['id']}/slots/{second_slot_id}/book",
+        headers=student_headers,
+    )
+    assert_error_envelope(second, 409, "already_booked")
+
+    repeat = client.post(
+        f"/api/v1/sessions/{session['id']}/slots/{first_slot_id}/book",
+        headers=student_headers,
+    )
+    assert_error_envelope(repeat, 409, "already_booked")
+
+    final_browse = client.get(
+        f"/api/v1/sessions/{session['id']}", headers=student_headers
+    )
+    assert final_browse.status_code == 200
+    final_ids = [slot["id"] for slot in final_browse.json()["slots"]]
+    assert second_slot_id in final_ids
+    assert len(final_ids) == len(slot_ids) - 1
