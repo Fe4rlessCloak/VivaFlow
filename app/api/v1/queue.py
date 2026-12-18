@@ -203,6 +203,52 @@ def create_live_break(
     return LiveBreakRead.model_validate(lane_break)
 
 
+@router.post(
+    "/{session_id}/lanes/{lane_id}/live-breaks/{break_id}/end",
+    response_model=LiveBreakRead,
+)
+def end_live_break(
+    session_id: int,
+    lane_id: int,
+    break_id: int,
+    db: DbSession,
+    now: Now,
+    current_user: StaffUser,
+) -> LiveBreakRead:
+    lane_break = queue_service.end_live_break(
+        db,
+        session_id=session_id,
+        lane_id=lane_id,
+        break_id=break_id,
+        actor=current_user,
+        now=now,
+    )
+    return LiveBreakRead.model_validate(lane_break)
+
+
+@router.post(
+    "/{session_id}/lanes/{lane_id}/live-breaks/{break_id}/cancel",
+    response_model=LiveBreakRead,
+)
+def cancel_live_break(
+    session_id: int,
+    lane_id: int,
+    break_id: int,
+    db: DbSession,
+    now: Now,
+    current_user: StaffUser,
+) -> LiveBreakRead:
+    lane_break = queue_service.cancel_live_break(
+        db,
+        session_id=session_id,
+        lane_id=lane_id,
+        break_id=break_id,
+        actor=current_user,
+        now=now,
+    )
+    return LiveBreakRead.model_validate(lane_break)
+
+
 @router.get(
     "/{session_id}/lanes/{lane_id}/queue-events",
     response_model=list[QueueEventRead],

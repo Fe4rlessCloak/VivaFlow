@@ -487,3 +487,161 @@ def test_live_break_keeps_waiting_booked_floor_when_it_ends_before_booking(
     assert [
         event["event_type"] for event in events
     ] == ["live_break_start"]
+
+
+def test_early_end_of_active_live_break_pulls_etas_back_and_records_event(
+    client, clock
+) -> None:
+    env = _bootstrap_lane(client, clock)
+    _, student_a_headers = _register_student(client, "early-a")
+    _, student_b_headers = _register_student(client, "early-b")
+    first_slot_id = env["slots"][0]["id"]
+    second_slot_id = env["slots"][1]["id"]
+    _book(client, env["session_id"], first_slot_id, student_a_headers)
+    _book(client, env["session_id"], second_slot_id, student_b_headers)
+    _activate(client, env["session_id"], env["instructor_headers"], clock)
+
+    clock.current = _at(2)
+    posted = _post_live_break(
+        client,
+        env["session_id"],
+        env["lane_id"],
+        env["ta_headers"],
+        {"duration_mins": 30, "note": "Long pause"},
+    )
+    assert posted.status_code == 201, posted.text
+    break_id = posted.json()["id"]
+    pushed = _lane_queue(client, env)
+    assert pushed["slots"][0]["estimated_start"] == _iso(_at(32))
+    assert pushed["slots"][1]["estimated_start"] == _iso(_at(47))
+
+    clock.current = _at(5)
+    ended = _end_live_break(
+        client,
+        env["session_id"],
+        env["lane_id"],
+        break_id,
+        env["instructor_headers"],
+    )
+    assert ended.status_code == 200, ended.text
+    ended_body = ended.json()
+    assert ended_body["id"] == break_id
+    assert ended_body["status"] == "ended"
+    assert ended_body["starts_at"] == _iso(_at(2))
+    assert ended_body["ends_at"] == _iso(_at(5))
+    assert ended_body["duration_mins"] == 30
+    assert ended_body["note"] == "Long pause"
+
+    recovered = _lane_queue(client, env)
+    assert recovered["on_break"] is False
+    assert recovered["break_ends_at"] is None
+    assert recovered["break_status"] is None
+    assert recovered["pending_break_ends_at"] is None
+    assert recovered["slots"][0]["estimated_start"] == _iso(_at(5))
+    assert recovered["slots"][1]["estimated_start"] == _iso(_at(20))
+
+    live_b = _live(client, env["session_id"], student_b_headers)
+    assert live_b["on_break"] is False
+    assert live_b["break_status"] is None
+    assert live_b["estimated_start"] == _iso(_at(20))
+
+    events = _events(client, env)
+    assert [
+        (event["event_type"], event["actor_id"], event["created_at"])
+        for event in events
+    ] == [
+        ("live_break_start", env["ta_id"], _iso(_at(2))),
+        ("live_break_end", env["instructor_id"], _iso(_at(5))),
+    ]
+    assert events[0]["delta_minutes"] == 30
+    assert events[0]["reason"] == "Long pause"
+    assert events[1]["delta_minutes"] == 30
+    assert events[1]["reason"] == "Long pause"
+    assert all(event["slot_id"] is None for event in events)
+
+
+def test_cancel_pending_live_break_before_viva_end_recalculates_etas(
+    client, clock
+) -> None:
+    env = _bootstrap_lane(client, clock)
+    _, student_a_headers = _register_student(client, "cancelpend-a")
+    _, student_b_headers = _register_student(client, "cancelpend-b")
+    first_slot_id = env["slots"][0]["id"]
+    second_slot_id = env["slots"][1]["id"]
+    _book(client, env["session_id"], first_slot_id, student_a_headers)
+    _book(client, env["session_id"], second_slot_id, student_b_headers)
+    _activate(client, env["session_id"], env["instructor_headers"], clock)
+
+    clock.current = _at(0)
+    assert (
+        _check_in(
+            client, env["session_id"], first_slot_id, student_a_headers
+        ).status_code
+        == 200
+    )
+    clock.current = _at(2)
+    assert (
+        _start(
+            client, env["session_id"], first_slot_id, env["ta_headers"]
+        ).status_code
+        == 200
+    )
+
+    clock.current = _at(5)
+    posted = _post_live_break(
+        client,
+        env["session_id"],
+        env["lane_id"],
+        env["ta_headers"],
+        {"duration_mins": 20, "note": "Maybe later"},
+    )
+    assert posted.status_code == 201, posted.text
+    break_id = posted.json()["id"]
+    assert posted.json()["status"] == "pending"
+    queued = _lane_queue(client, env)
+    assert queued["break_status"] == "pending"
+    assert queued["pending_break_ends_at"] == _iso(_at(37))
+    assert queued["slots"][1]["estimated_start"] == _iso(_at(37))
+
+    clock.current = _at(6)
+    cancelled = _cancel_live_break(
+        client,
+        env["session_id"],
+        env["lane_id"],
+        break_id,
+        env["ta_headers"],
+    )
+    assert cancelled.status_code == 200, cancelled.text
+    cancelled_body = cancelled.json()
+    assert cancelled_body["status"] == "cancelled"
+    assert cancelled_body["starts_at"] is None
+    assert cancelled_body["ends_at"] is None
+    assert cancelled_body["duration_mins"] == 20
+    assert cancelled_body["note"] == "Maybe later"
+
+    recovered = _lane_queue(client, env)
+    assert recovered["on_break"] is False
+    assert recovered["break_ends_at"] is None
+    assert recovered["break_status"] is None
+    assert recovered["pending_break_ends_at"] is None
+    assert recovered["in_progress_slot_id"] == first_slot_id
+    assert recovered["slots"][1]["estimated_start"] == _iso(_at(17))
+
+    live_b = _live(client, env["session_id"], student_b_headers)
+    assert live_b["on_break"] is False
+    assert live_b["break_status"] is None
+    assert live_b["pending_break_ends_at"] is None
+    assert live_b["estimated_start"] == _iso(_at(17))
+
+    events = _events(client, env)
+    assert [
+        (event["event_type"], event["actor_id"], event["created_at"])
+        for event in events
+    ] == [
+        ("check_in", events[0]["actor_id"], _iso(_at(0))),
+        ("start", env["ta_id"], _iso(_at(2))),
+        ("live_break_cancel", env["ta_id"], _iso(_at(6))),
+    ]
+    assert events[-1]["delta_minutes"] == 20
+    assert events[-1]["reason"] == "Maybe later"
+    assert events[-1]["slot_id"] is None

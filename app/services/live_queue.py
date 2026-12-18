@@ -859,6 +859,123 @@ def post_live_break(
     return lane_break
 
 
+def _get_live_break_for_update(
+    db: Session, *, lane: Lane, break_id: int
+) -> LaneBreak:
+    lane_break = db.scalar(
+        select(LaneBreak)
+        .where(
+            LaneBreak.id == break_id,
+            LaneBreak.lane_id == lane.id,
+            LaneBreak.break_type == BreakType.LIVE.value,
+        )
+        .with_for_update()
+    )
+    if lane_break is None:
+        raise live_break_not_found()
+    return lane_break
+
+
+def end_live_break(
+    db: Session,
+    *,
+    session_id: int,
+    lane_id: int,
+    break_id: int,
+    actor: User,
+    now: datetime,
+) -> LaneBreak:
+    session, lane = resolve_staff_lane(
+        db, session_id=session_id, lane_id=lane_id, user=actor
+    )
+    if session.status != SessionStatus.ACTIVE.value:
+        raise session_not_active()
+
+    lock_lane(db, lane.id)
+    lane_break = _get_live_break_for_update(db, lane=lane, break_id=break_id)
+    if lane_break.status == LiveBreakStatus.PENDING.value:
+        lane_break.status = LiveBreakStatus.CANCELLED.value
+        lane_break.updated_at = now
+        event_type = QueueEventType.LIVE_BREAK_CANCEL
+    elif lane_break.status == LiveBreakStatus.ACTIVE.value:
+        if lane_break.ends_at is not None and lane_break.ends_at <= now:
+            raise live_break_closed(LiveBreakStatus.ENDED.value)
+        starts_at = lane_break.starts_at or now
+        lane_break.status = LiveBreakStatus.ENDED.value
+        lane_break.ends_at = max(now, starts_at)
+        lane_break.updated_at = now
+        event_type = QueueEventType.LIVE_BREAK_END
+    else:
+        raise live_break_closed(lane_break.status or "")
+
+    record_queue_event(
+        db,
+        session_id=session.id,
+        lane_id=lane.id,
+        slot_id=None,
+        event_type=event_type,
+        actor_id=actor.id,
+        now=now,
+        delta_minutes=lane_break.duration_mins,
+        reason=lane_break.note,
+    )
+    refresh_lane_breaks(db, lane)
+    slots = lock_lane_slots(db, lane.id)
+    recalculate_lane(db, session=session, lane=lane, slots=slots, now=now)
+    db.commit()
+    db.refresh(lane_break)
+    return lane_break
+
+
+def cancel_live_break(
+    db: Session,
+    *,
+    session_id: int,
+    lane_id: int,
+    break_id: int,
+    actor: User,
+    now: datetime,
+) -> LaneBreak:
+    session, lane = resolve_staff_lane(
+        db, session_id=session_id, lane_id=lane_id, user=actor
+    )
+    if session.status != SessionStatus.ACTIVE.value:
+        raise session_not_active()
+
+    lock_lane(db, lane.id)
+    lane_break = _get_live_break_for_update(db, lane=lane, break_id=break_id)
+    if lane_break.status == LiveBreakStatus.PENDING.value:
+        lane_break.status = LiveBreakStatus.CANCELLED.value
+        lane_break.updated_at = now
+    elif lane_break.status == LiveBreakStatus.ACTIVE.value:
+        if lane_break.ends_at is not None and lane_break.ends_at <= now:
+            raise live_break_closed(LiveBreakStatus.ENDED.value)
+        starts_at = lane_break.starts_at or now
+        lane_break.status = LiveBreakStatus.CANCELLED.value
+        lane_break.ends_at = max(now, starts_at)
+        lane_break.updated_at = now
+    else:
+        raise live_break_closed(lane_break.status or "")
+
+    record_queue_event(
+        db,
+        session_id=session.id,
+        lane_id=lane.id,
+        slot_id=None,
+        event_type=QueueEventType.LIVE_BREAK_CANCEL,
+        actor_id=actor.id,
+        now=now,
+        delta_minutes=lane_break.duration_mins,
+        reason=lane_break.note,
+    )
+    refresh_lane_breaks(db, lane)
+    slots = lock_lane_slots(db, lane.id)
+    recalculate_lane(db, session=session, lane=lane, slots=slots, now=now)
+    db.commit()
+    db.refresh(lane_break)
+    return lane_break
+
+
 def list_queue_events(
     db: Session,
     *,
