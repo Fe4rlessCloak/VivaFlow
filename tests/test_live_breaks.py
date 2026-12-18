@@ -438,3 +438,52 @@ def test_live_break_posted_during_viva_is_pending_then_starts_at_actual_end(
     assert start_event["slot_id"] is None
     assert start_event["delta_minutes"] == 10
     assert start_event["reason"] == "After viva"
+
+
+def test_live_break_keeps_waiting_booked_floor_when_it_ends_before_booking(
+    client, clock
+) -> None:
+    env = _bootstrap_lane(client, clock)
+    _, student_headers = _register_student(client, "floor")
+    second_slot_id = env["slots"][1]["id"]
+    _book(client, env["session_id"], second_slot_id, student_headers)
+    _activate(client, env["session_id"], env["instructor_headers"], clock)
+
+    clock.current = _at(2)
+    response = _post_live_break(
+        client,
+        env["session_id"],
+        env["lane_id"],
+        env["instructor_headers"],
+        {"duration_mins": 5},
+    )
+    assert response.status_code == 201, response.text
+    assert response.json()["ends_at"] == _iso(_at(7))
+
+    queue = _lane_queue(client, env)
+    assert queue["on_break"] is True
+    assert queue["break_ends_at"] == _iso(_at(7))
+    assert queue["slots"][1]["scheduled_start"] == _iso(_at(15))
+    assert queue["slots"][1]["estimated_start"] == _iso(_at(15))
+
+    live = _live(client, env["session_id"], student_headers)
+    assert live["on_break"] is True
+    assert live["break_ends_at"] == _iso(_at(7))
+    assert live["estimated_start"] == _iso(_at(15))
+
+    clock.current = _at(8)
+    expired = _lane_queue(client, env)
+    assert expired["on_break"] is False
+    assert expired["break_ends_at"] is None
+    assert expired["break_status"] is None
+    assert expired["pending_break_ends_at"] is None
+    assert expired["slots"][1]["estimated_start"] == _iso(_at(15))
+
+    expired_live = _live(client, env["session_id"], student_headers)
+    assert expired_live["on_break"] is False
+    assert expired_live["break_status"] is None
+
+    events = _events(client, env)
+    assert [
+        event["event_type"] for event in events
+    ] == ["live_break_start"]
