@@ -1,3 +1,4 @@
+from datetime import timedelta
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Response
@@ -434,6 +435,7 @@ def create_lane_break(
     _validate_break_against_session(
         session,
         after_slot_number=payload.after_slot_number,
+        duration_mins=payload.duration_mins,
         starts_at=payload.starts_at,
         ends_at=payload.ends_at,
     )
@@ -442,6 +444,7 @@ def create_lane_break(
         lane_id=lane.id,
         break_type=BreakType.SCHEDULED.value,
         after_slot_number=payload.after_slot_number,
+        duration_mins=payload.duration_mins,
         starts_at=payload.starts_at,
         ends_at=payload.ends_at,
         created_at=now,
@@ -472,19 +475,19 @@ def update_lane_break(
     lane_break = _get_break(db, lane, break_id)
     fields_set = payload.model_fields_set
 
-    if "after_slot_number" in fields_set and payload.after_slot_number is not None:
-        after_slot_number = payload.after_slot_number
-        starts_at = None
-        ends_at = None
-    elif "starts_at" in fields_set or "ends_at" in fields_set:
+    if "starts_at" in fields_set or "ends_at" in fields_set:
+        existing_is_window = lane_break.after_slot_number is None
         after_slot_number = None
+        duration_mins = None
         starts_at = (
             payload.starts_at
             if "starts_at" in fields_set
-            else lane_break.starts_at
+            else (lane_break.starts_at if existing_is_window else None)
         )
         ends_at = (
-            payload.ends_at if "ends_at" in fields_set else lane_break.ends_at
+            payload.ends_at
+            if "ends_at" in fields_set
+            else (lane_break.ends_at if existing_is_window else None)
         )
         if starts_at is None or ends_at is None:
             raise AppError(
@@ -494,12 +497,36 @@ def update_lane_break(
             )
         if starts_at >= ends_at:
             raise AppError(422, "validation_error", "starts_at must be before ends_at.")
-    elif "after_slot_number" in fields_set:
-        raise AppError(
-            422,
-            "validation_error",
-            "Break must specify either after_slot_number or a clock window.",
+    elif "after_slot_number" in fields_set or "duration_mins" in fields_set:
+        existing_is_after_slot = lane_break.after_slot_number is not None
+        starts_at = None
+        ends_at = None
+        after_slot_number = (
+            payload.after_slot_number
+            if "after_slot_number" in fields_set
+            else (
+                lane_break.after_slot_number
+                if existing_is_after_slot
+                else None
+            )
         )
+        duration_mins = (
+            payload.duration_mins
+            if "duration_mins" in fields_set
+            else (lane_break.duration_mins if existing_is_after_slot else None)
+        )
+        if after_slot_number is None:
+            raise AppError(
+                422,
+                "validation_error",
+                "after_slot_number is required for after-slot breaks.",
+            )
+        if duration_mins is None:
+            raise AppError(
+                422,
+                "validation_error",
+                "After-slot breaks require duration_mins.",
+            )
     else:
         raise AppError(
             422,
@@ -510,11 +537,13 @@ def update_lane_break(
     _validate_break_against_session(
         session,
         after_slot_number=after_slot_number,
+        duration_mins=duration_mins,
         starts_at=starts_at,
         ends_at=ends_at,
     )
 
     lane_break.after_slot_number = after_slot_number
+    lane_break.duration_mins = duration_mins
     lane_break.starts_at = starts_at
     lane_break.ends_at = ends_at
     lane_break.updated_at = now
@@ -612,21 +641,35 @@ def _validate_break_against_session(
     session: EvaluationSession,
     *,
     after_slot_number: int | None,
+    duration_mins: int | None,
     starts_at,
     ends_at,
 ) -> None:
     if after_slot_number is not None:
-        window_minutes = int(
-            (session.end_time - session.start_time).total_seconds() // 60
-        )
-        if after_slot_number * session.slot_duration_mins > window_minutes:
+        if duration_mins is None or duration_mins < 1:
             raise AppError(
                 422,
                 "validation_error",
-                "Scheduled Break after_slot_number does not fit within the "
-                "session window.",
+                "After-slot breaks require a positive duration_mins.",
+            )
+        needed = timedelta(
+            minutes=after_slot_number * session.slot_duration_mins
+            + duration_mins
+        )
+        if needed > session.end_time - session.start_time:
+            raise AppError(
+                422,
+                "validation_error",
+                "Scheduled Break after_slot_number and duration_mins do not fit "
+                "within the session window.",
             )
         return
+    if duration_mins is not None:
+        raise AppError(
+            422,
+            "validation_error",
+            "Clock-window breaks must not specify duration_mins.",
+        )
     if starts_at is None or ends_at is None or starts_at >= ends_at:
         raise AppError(422, "validation_error", "Invalid Break clock window.")
     if starts_at < session.start_time or ends_at > session.end_time:
@@ -644,14 +687,21 @@ def _validate_existing_breaks(
     end_time,
     slot_duration_mins: int,
 ) -> None:
-    window_minutes = int((end_time - start_time).total_seconds() // 60)
+    window = end_time - start_time
     for lane in session.lanes:
         for lane_break in lane.breaks:
             if lane_break.after_slot_number is not None:
-                if (
-                    lane_break.after_slot_number * slot_duration_mins
-                    > window_minutes
-                ):
+                if lane_break.duration_mins is None:
+                    raise AppError(
+                        422,
+                        "validation_error",
+                        "Existing after-slot Breaks must have a duration_mins.",
+                    )
+                needed = timedelta(
+                    minutes=lane_break.after_slot_number * slot_duration_mins
+                    + lane_break.duration_mins
+                )
+                if needed > window:
                     raise AppError(
                         422,
                         "validation_error",

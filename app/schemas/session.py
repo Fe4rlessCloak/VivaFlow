@@ -210,6 +210,7 @@ class LaneUpdate(StrictRequest):
 
 class LaneBreakCreate(StrictRequest):
     after_slot_number: int | None = Field(default=None, ge=1)
+    duration_mins: int | None = Field(default=None, ge=1)
     starts_at: datetime | None = None
     ends_at: datetime | None = None
 
@@ -231,7 +232,14 @@ class LaneBreakCreate(StrictRequest):
             raise ValueError(
                 "Break must specify either after_slot_number or a clock window."
             )
-        if has_window:
+        if has_after_slot:
+            if self.duration_mins is None:
+                raise ValueError("After-slot breaks require duration_mins.")
+        else:
+            if self.duration_mins is not None:
+                raise ValueError(
+                    "Clock-window breaks must not specify duration_mins."
+                )
             if self.starts_at is None or self.ends_at is None:
                 raise ValueError(
                     "Clock-window breaks require both starts_at and ends_at."
@@ -243,6 +251,7 @@ class LaneBreakCreate(StrictRequest):
 
 class LaneBreakUpdate(StrictRequest):
     after_slot_number: int | None = Field(default=None, ge=1)
+    duration_mins: int | None = Field(default=None, ge=1)
     starts_at: datetime | None = None
     ends_at: datetime | None = None
 
@@ -261,6 +270,12 @@ class LaneBreakUpdate(StrictRequest):
             raise ValueError(
                 "Break must specify either after_slot_number or a clock "
                 "window, not both."
+            )
+        if self.duration_mins is not None and (
+            self.starts_at is not None or self.ends_at is not None
+        ):
+            raise ValueError(
+                "Clock-window breaks must not specify duration_mins."
             )
         if (
             self.starts_at is not None
@@ -296,6 +311,7 @@ class LaneBreakRead(BaseModel):
     lane_id: int
     break_type: BreakType
     after_slot_number: int | None
+    duration_mins: int | None
     starts_at: datetime | None
     ends_at: datetime | None
     created_at: datetime

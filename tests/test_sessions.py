@@ -604,11 +604,12 @@ def test_lane_scheduled_breaks_after_slot_and_clock_window_crud_in_draft(
     after_slot = client.post(
         f"/api/v1/sessions/{session_id}/lanes/{lane_id}/breaks",
         headers=instructor_headers,
-        json={"after_slot_number": 4},
+        json={"after_slot_number": 4, "duration_mins": 10},
     )
     assert after_slot.status_code == 201, after_slot.text
     assert after_slot.json()["break_type"] == "scheduled"
     assert after_slot.json()["after_slot_number"] == 4
+    assert after_slot.json()["duration_mins"] == 10
     assert after_slot.json()["starts_at"] is None
     assert after_slot.json()["ends_at"] is None
 
@@ -622,13 +623,14 @@ def test_lane_scheduled_breaks_after_slot_and_clock_window_crud_in_draft(
     )
     assert clock_window.status_code == 201, clock_window.text
     assert clock_window.json()["after_slot_number"] is None
+    assert clock_window.json()["duration_mins"] is None
     assert clock_window.json()["starts_at"] == "2026-01-20T10:00:00Z"
     assert clock_window.json()["ends_at"] == "2026-01-20T10:30:00Z"
 
     third = client.post(
         f"/api/v1/sessions/{session_id}/lanes/{lane_id}/breaks",
         headers=instructor_headers,
-        json={"after_slot_number": 1},
+        json={"after_slot_number": 1, "duration_mins": 5},
     )
     assert_error_envelope(third, 409, "break_limit_exceeded")
 
@@ -638,10 +640,11 @@ def test_lane_scheduled_breaks_after_slot_and_clock_window_crud_in_draft(
     edited = client.patch(
         f"/api/v1/sessions/{session_id}/lanes/{lane_id}/breaks/{after_slot.json()['id']}",
         headers=instructor_headers,
-        json={"after_slot_number": 5},
+        json={"after_slot_number": 5, "duration_mins": 12},
     )
     assert edited.status_code == 200, edited.text
     assert edited.json()["after_slot_number"] == 5
+    assert edited.json()["duration_mins"] == 12
 
     switched = client.patch(
         f"/api/v1/sessions/{session_id}/lanes/{lane_id}/breaks/{after_slot.json()['id']}",
@@ -653,6 +656,7 @@ def test_lane_scheduled_breaks_after_slot_and_clock_window_crud_in_draft(
     )
     assert switched.status_code == 200, switched.text
     assert switched.json()["after_slot_number"] is None
+    assert switched.json()["duration_mins"] is None
     assert switched.json()["starts_at"] == "2026-01-20T11:00:00Z"
 
     removed = client.delete(
@@ -675,16 +679,28 @@ def test_lane_scheduled_breaks_after_slot_and_clock_window_crud_in_draft(
 @pytest.mark.parametrize(
     "payload",
     [
-        {"after_slot_number": 13},
-        {"after_slot_number": 0},
-        {"after_slot_number": -1},
+        {"after_slot_number": 13, "duration_mins": 5},
+        {"after_slot_number": 12, "duration_mins": 1},
+        {"after_slot_number": 0, "duration_mins": 5},
+        {"after_slot_number": -1, "duration_mins": 5},
+        {"after_slot_number": 4},
+        {"after_slot_number": 4, "duration_mins": None},
+        {"after_slot_number": 4, "duration_mins": 0},
+        {"after_slot_number": 4, "duration_mins": -5},
+        {"duration_mins": 5},
         {"starts_at": "2026-01-20T08:30:00Z", "ends_at": "2026-01-20T09:30:00Z"},
         {"starts_at": "2026-01-20T11:45:00Z", "ends_at": "2026-01-20T12:15:00Z"},
+        {
+            "starts_at": "2026-01-20T10:00:00Z",
+            "ends_at": "2026-01-20T10:30:00Z",
+            "duration_mins": 5,
+        },
         {"starts_at": "2026-01-20T10:30:00Z", "ends_at": "2026-01-20T10:00:00Z"},
         {"starts_at": "2026-01-20T10:00:00Z"},
         {"ends_at": "2026-01-20T10:00:00Z"},
         {
             "after_slot_number": 2,
+            "duration_mins": 5,
             "starts_at": "2026-01-20T10:00:00Z",
             "ends_at": "2026-01-20T10:30:00Z",
         },
@@ -707,6 +723,51 @@ def test_scheduled_break_validation_against_session_window(
     assert_error_envelope(response, 422, "validation_error")
 
 
+def test_switching_break_shapes_requires_duration_for_after_slot(
+    client, clock, instructor_headers
+) -> None:
+    session = _create_session(client, instructor_headers)
+    lane = _create_lane(
+        client, instructor_headers, session["id"], clock, "breakswitch"
+    )
+    window_break = client.post(
+        f"/api/v1/sessions/{session['id']}/lanes/{lane['id']}/breaks",
+        headers=instructor_headers,
+        json={
+            "starts_at": "2026-01-20T10:00:00Z",
+            "ends_at": "2026-01-20T10:30:00Z",
+        },
+    )
+    assert window_break.status_code == 201, window_break.text
+    break_id = window_break.json()["id"]
+
+    missing_duration = client.patch(
+        f"/api/v1/sessions/{session['id']}/lanes/{lane['id']}/breaks/{break_id}",
+        headers=instructor_headers,
+        json={"after_slot_number": 2},
+    )
+    assert_error_envelope(missing_duration, 422, "validation_error")
+
+    window_with_duration = client.patch(
+        f"/api/v1/sessions/{session['id']}/lanes/{lane['id']}/breaks/{break_id}",
+        headers=instructor_headers,
+        json={"duration_mins": 5},
+    )
+    assert_error_envelope(window_with_duration, 422, "validation_error")
+
+    switched = client.patch(
+        f"/api/v1/sessions/{session['id']}/lanes/{lane['id']}/breaks/{break_id}",
+        headers=instructor_headers,
+        json={"after_slot_number": 2, "duration_mins": 8},
+    )
+    assert switched.status_code == 200, switched.text
+    body = switched.json()
+    assert body["after_slot_number"] == 2
+    assert body["duration_mins"] == 8
+    assert body["starts_at"] is None
+    assert body["ends_at"] is None
+
+
 def test_session_schedule_update_revalidates_existing_scheduled_breaks(
     client, clock, instructor_headers
 ) -> None:
@@ -717,7 +778,7 @@ def test_session_schedule_update_revalidates_existing_scheduled_breaks(
     client.post(
         f"/api/v1/sessions/{session_id}/lanes/{lane['id']}/breaks",
         headers=instructor_headers,
-        json={"after_slot_number": 10},
+        json={"after_slot_number": 10, "duration_mins": 10},
     )
     client.post(
         f"/api/v1/sessions/{session_id}/lanes/{lane['id']}/breaks",
@@ -750,7 +811,7 @@ def test_session_schedule_update_revalidates_existing_scheduled_breaks(
     unowned = client.post(
         f"/api/v1/sessions/{session_id}/lanes/{lane['id']}/breaks",
         headers=other_headers,
-        json={"after_slot_number": 2},
+        json={"after_slot_number": 2, "duration_mins": 5},
     )
     assert_error_envelope(unowned, 404, "session_not_found")
 
@@ -773,7 +834,7 @@ def test_non_draft_session_is_readable_but_all_configuration_edits_are_rejected(
     lane_break = client.post(
         f"/api/v1/sessions/{session_id}/lanes/{lane['id']}/breaks",
         headers=instructor_headers,
-        json={"after_slot_number": 2},
+        json={"after_slot_number": 2, "duration_mins": 5},
     ).json()
     other_ta = _provision_ta(clock, "frozen2")
 
@@ -820,12 +881,12 @@ def test_non_draft_session_is_readable_but_all_configuration_edits_are_rejected(
         (
             "post",
             f"/api/v1/sessions/{session_id}/lanes/{lane['id']}/breaks",
-            {"after_slot_number": 3},
+            {"after_slot_number": 3, "duration_mins": 5},
         ),
         (
             "patch",
             f"/api/v1/sessions/{session_id}/lanes/{lane['id']}/breaks/{lane_break['id']}",
-            {"after_slot_number": 3},
+            {"after_slot_number": 3, "duration_mins": 5},
         ),
         (
             "delete",
@@ -869,7 +930,7 @@ def test_deleting_lane_and_draft_session_cascades_configuration(
     client.post(
         f"/api/v1/sessions/{session_id}/lanes/{lane['id']}/breaks",
         headers=instructor_headers,
-        json={"after_slot_number": 1},
+        json={"after_slot_number": 1, "duration_mins": 5},
     )
 
     lane_deleted = client.delete(
@@ -884,7 +945,7 @@ def test_deleting_lane_and_draft_session_cascades_configuration(
     client.post(
         f"/api/v1/sessions/{session_id}/lanes/{second_lane['id']}/breaks",
         headers=instructor_headers,
-        json={"after_slot_number": 1},
+        json={"after_slot_number": 1, "duration_mins": 5},
     )
 
     deleted = client.delete(f"/api/v1/sessions/{session_id}", headers=instructor_headers)

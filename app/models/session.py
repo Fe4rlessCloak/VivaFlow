@@ -188,11 +188,17 @@ class LaneBreak(TimestampMixin, Base):
         ),
         CheckConstraint(
             "(after_slot_number IS NOT NULL "
+            "AND duration_mins IS NOT NULL "
             "AND starts_at IS NULL AND ends_at IS NULL) "
             "OR (after_slot_number IS NULL "
+            "AND duration_mins IS NULL "
             "AND starts_at IS NOT NULL AND ends_at IS NOT NULL "
             "AND ends_at > starts_at)",
             name="ck_lane_breaks_shape",
+        ),
+        CheckConstraint(
+            "duration_mins IS NULL OR duration_mins >= 1",
+            name="ck_lane_breaks_duration_mins",
         ),
     )
 
@@ -209,6 +215,7 @@ class LaneBreak(TimestampMixin, Base):
         server_default=BreakType.SCHEDULED.value,
     )
     after_slot_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    duration_mins: Mapped[int | None] = mapped_column(Integer, nullable=True)
     starts_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
