@@ -28,7 +28,7 @@ def ensure_draft(session: EvaluationSession) -> None:
         raise AppError(
             409,
             "session_not_draft",
-            "Evaluation session configuration can only be changed while draft.",
+            "Evaluation Session configuration can only be changed while draft.",
         )
 
 
@@ -96,7 +96,7 @@ def validate_break_against_session(
                 422,
                 "validation_error",
                 "Scheduled Break after_slot_number and duration_mins do not fit "
-                "within the session window.",
+                "within the Evaluation Session window.",
             )
         return
     if duration_mins is not None:
@@ -111,7 +111,7 @@ def validate_break_against_session(
         raise AppError(
             422,
             "validation_error",
-            "Scheduled Break clock window must lie within the session window.",
+            "Scheduled Break clock window must lie within the Evaluation Session window.",
         )
 
 
@@ -143,7 +143,7 @@ def validate_existing_breaks(
                         422,
                         "validation_error",
                         "Existing scheduled Breaks no longer fit within the "
-                        "session window.",
+                        "Evaluation Session window.",
                     )
             else:
                 if (
@@ -156,7 +156,7 @@ def validate_existing_breaks(
                         422,
                         "validation_error",
                         "Existing scheduled Break clock windows must lie within "
-                        "the session window.",
+                        "the Evaluation Session window.",
                     )
 
 
@@ -222,7 +222,8 @@ def validate_publishable(
                 raise AppError(
                     422,
                     "invalid_scheduled_break",
-                    "Scheduled Breaks must fit within the session window.",
+                    "Scheduled Breaks must fit within the Evaluation Session "
+                    "window.",
                 ) from exc
             break_specs.append(
                 BreakSpec(
@@ -242,7 +243,8 @@ def validate_publishable(
             raise AppError(
                 422,
                 "window_too_short",
-                "The session window cannot fit at least one Slot for every Lane.",
+                "The Evaluation Session window cannot fit at least one Slot "
+                "for every Lane.",
             )
         slot_plan[lane.id] = lane_slots
     return slot_plan

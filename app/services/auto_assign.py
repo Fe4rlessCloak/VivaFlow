@@ -67,7 +67,7 @@ def auto_assign(
     rng: random.Random,
     now: datetime,
 ) -> AutoAssignResponse:
-    session = get_staff_session(db, session_id, actor)
+    session = get_staff_session(db, session_id, actor, lock=True)
     ensure_session_open(session)
 
     booked_student_ids = set(

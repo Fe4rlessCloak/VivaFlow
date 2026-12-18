@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from sqlalchemy import select
@@ -23,11 +24,19 @@ from app.services.access import ensure_session_active, resolve_staff_lane
 from app.services.queue_events import record_queue_event
 
 
+@dataclass(frozen=True)
+class BreakViewState:
+    on_break: bool
+    break_ends_at: datetime | None
+    break_status: str | None
+    pending_break_ends_at: datetime | None
+
+
 def lane_on_break(break_ends_at: datetime) -> AppError:
     return AppError(
         409,
         "lane_on_break",
-        "Lane is on a live Break and cannot start a Slot yet.",
+        "Lane is on a Break and cannot start a Slot yet.",
         details={"break_ends_at": break_ends_at.isoformat()},
     )
 
@@ -138,13 +147,94 @@ def lane_break_status(lane: Lane, now: datetime) -> tuple[bool, datetime | None]
     return False, None
 
 
-def _pending_live_break_end(
+def scheduled_break_intervals(
+    lane: Lane,
+    *,
+    slots: list,
+    slot_duration_mins: int,
+) -> list[tuple[datetime, datetime]]:
+    """Return scheduled Break intervals for a Lane deterministically.
+
+    Clock-window Breaks use their configured ``starts_at``/``ends_at``.
+    After-slot Breaks begin after the Kth Slot's `scheduled_start` plus
+    `slot_duration_mins` and last for `duration_mins`.
+    """
+    slots_by_number = {slot.slot_number: slot for slot in slots}
+    intervals: list[tuple[datetime, datetime]] = []
+    for lane_break in lane.breaks:
+        if lane_break.break_type != BreakType.SCHEDULED.value:
+            continue
+        if (
+            lane_break.starts_at is not None
+            and lane_break.ends_at is not None
+        ):
+            intervals.append((lane_break.starts_at, lane_break.ends_at))
+            continue
+        if (
+            lane_break.after_slot_number is not None
+            and lane_break.duration_mins is not None
+        ):
+            after_slot = slots_by_number.get(lane_break.after_slot_number)
+            if after_slot is None:
+                continue
+            starts_at = after_slot.scheduled_start + timedelta(
+                minutes=slot_duration_mins
+            )
+            ends_at = starts_at + timedelta(minutes=lane_break.duration_mins)
+            intervals.append((starts_at, ends_at))
+    return intervals
+
+
+def get_active_scheduled_break_end(
+    lane: Lane,
+    *,
+    slots: list,
+    slot_duration_mins: int,
+    now: datetime,
+) -> datetime | None:
+    """Return the end of an active scheduled Break, if now is inside one."""
+    active_ends = [
+        ends_at
+        for starts_at, ends_at in scheduled_break_intervals(
+            lane, slots=slots, slot_duration_mins=slot_duration_mins
+        )
+        if starts_at <= now < ends_at
+    ]
+    return max(active_ends) if active_ends else None
+
+
+def get_active_break_end(
+    lane: Lane,
+    *,
+    slots: list,
+    session: EvaluationSession,
+    now: datetime,
+) -> datetime | None:
+    """Return the active live or scheduled Break end blocking new starts."""
+    candidates = [
+        value
+        for value in (
+            get_active_live_break_end(lane, now),
+            get_active_scheduled_break_end(
+                lane,
+                slots=slots,
+                slot_duration_mins=session.slot_duration_mins,
+                now=now,
+            ),
+        )
+        if value is not None and value > now
+    ]
+    return max(candidates) if candidates else None
+
+
+def pending_live_break_end(
     lane: Lane,
     *,
     slots: list,
     now: datetime,
     slot_duration_mins: int,
 ) -> tuple[LaneBreak | None, datetime | None]:
+    """Projected end of a pending live Break, if any."""
     pending = _pending_live_break(lane)
     if pending is None:
         return None, None
@@ -167,38 +257,39 @@ def _pending_live_break_end(
     return pending, slot_end + duration
 
 
-def pending_live_break_end(
-    lane: Lane,
-    *,
-    slots: list,
-    now: datetime,
-    slot_duration_mins: int,
-) -> tuple[LaneBreak | None, datetime | None]:
-    """Public read-only projected end of a pending live Break, if any."""
-    return _pending_live_break_end(
-        lane, slots=slots, now=now, slot_duration_mins=slot_duration_mins
-    )
-
-
-def _lane_break_view_state(
+def get_effective_break_end(
     lane: Lane,
     *,
     slots: list,
     session: EvaluationSession,
     now: datetime,
-) -> tuple[bool, datetime | None, str | None, datetime | None]:
-    active_end = get_active_live_break_end(lane, now)
-    if active_end is not None and active_end > now:
-        return True, active_end, LiveBreakStatus.ACTIVE.value, None
-    pending, pending_end = _pending_live_break_end(
+) -> datetime | None:
+    """Full Break end used by ETA projection and fit checks.
+
+    Combines active live and scheduled Breaks with a pending live Break's
+    projected end so requeue/reinstate projections match live views.
+    """
+    _, pending_end = pending_live_break_end(
         lane,
         slots=slots,
         now=now,
         slot_duration_mins=session.slot_duration_mins,
     )
-    if pending is not None:
-        return False, None, LiveBreakStatus.PENDING.value, pending_end
-    return False, None, None, None
+    candidates = [
+        value
+        for value in (
+            get_active_live_break_end(lane, now),
+            get_active_scheduled_break_end(
+                lane,
+                slots=slots,
+                slot_duration_mins=session.slot_duration_mins,
+                now=now,
+            ),
+            pending_end,
+        )
+        if value is not None and value > now
+    ]
+    return max(candidates) if candidates else None
 
 
 def lane_break_view_state(
@@ -207,10 +298,34 @@ def lane_break_view_state(
     slots: list,
     session: EvaluationSession,
     now: datetime,
-) -> tuple[bool, datetime | None, str | None, datetime | None]:
-    """Public read-only view of a Lane's active/pending live Break state."""
-    return _lane_break_view_state(
-        lane, slots=slots, session=session, now=now
+) -> BreakViewState:
+    """Read-only view of a Lane's active/pending live Break state."""
+    active_end = get_active_live_break_end(lane, now)
+    if active_end is not None and active_end > now:
+        return BreakViewState(
+            on_break=True,
+            break_ends_at=active_end,
+            break_status=LiveBreakStatus.ACTIVE.value,
+            pending_break_ends_at=None,
+        )
+    pending, pending_end = pending_live_break_end(
+        lane,
+        slots=slots,
+        now=now,
+        slot_duration_mins=session.slot_duration_mins,
+    )
+    if pending is not None:
+        return BreakViewState(
+            on_break=False,
+            break_ends_at=None,
+            break_status=LiveBreakStatus.PENDING.value,
+            pending_break_ends_at=pending_end,
+        )
+    return BreakViewState(
+        on_break=False,
+        break_ends_at=None,
+        break_status=None,
+        pending_break_ends_at=None,
     )
 
 
@@ -234,6 +349,7 @@ def post_live_break(
     duration_mins: int,
     note: str | None,
 ) -> LaneBreak:
+    from app.services.no_show_sweep import sweep_lane_no_shows
     from app.services.queue_projection import lock_lane_slots, recalculate_lane
 
     session, lane = resolve_staff_lane(
@@ -243,6 +359,10 @@ def post_live_break(
 
     lock_lane(db, lane.id)
     refresh_lane_breaks(db, lane)
+    slots = lock_lane_slots(db, lane.id)
+    sweep_lane_no_shows(
+        db, session=session, lane=lane, slots=slots, now=now
+    )
     expire_finished_live_breaks(db, session=session, lane=lane, now=now)
     db.flush()
     existing = next(
@@ -264,7 +384,6 @@ def post_live_break(
             break_ends_at=existing.ends_at,
         )
 
-    slots = lock_lane_slots(db, lane.id)
     in_progress = next(
         (
             slot
@@ -337,7 +456,7 @@ def _get_live_break_for_update(
     return lane_break
 
 
-def end_live_break(
+def _close_live_break(
     db: Session,
     *,
     session_id: int,
@@ -345,7 +464,9 @@ def end_live_break(
     break_id: int,
     actor: User,
     now: datetime,
+    cancel: bool,
 ) -> LaneBreak:
+    from app.services.no_show_sweep import sweep_lane_no_shows
     from app.services.queue_projection import lock_lane_slots, recalculate_lane
 
     session, lane = resolve_staff_lane(
@@ -354,6 +475,10 @@ def end_live_break(
     ensure_session_active(session)
 
     lock_lane(db, lane.id)
+    slots = lock_lane_slots(db, lane.id)
+    sweep_lane_no_shows(
+        db, session=session, lane=lane, slots=slots, now=now
+    )
     lane_break = _get_live_break_for_update(db, lane=lane, break_id=break_id)
     if lane_break.status == LiveBreakStatus.PENDING.value:
         lane_break.status = LiveBreakStatus.CANCELLED.value
@@ -363,10 +488,14 @@ def end_live_break(
         if lane_break.ends_at is not None and lane_break.ends_at <= now:
             raise live_break_closed(LiveBreakStatus.ENDED.value)
         starts_at = lane_break.starts_at or now
-        lane_break.status = LiveBreakStatus.ENDED.value
+        if cancel:
+            lane_break.status = LiveBreakStatus.CANCELLED.value
+            event_type = QueueEventType.LIVE_BREAK_CANCEL
+        else:
+            lane_break.status = LiveBreakStatus.ENDED.value
+            event_type = QueueEventType.LIVE_BREAK_END
         lane_break.ends_at = max(now, starts_at)
         lane_break.updated_at = now
-        event_type = QueueEventType.LIVE_BREAK_END
     else:
         raise live_break_closed(lane_break.status or "")
 
@@ -382,11 +511,30 @@ def end_live_break(
         reason=lane_break.note,
     )
     refresh_lane_breaks(db, lane)
-    slots = lock_lane_slots(db, lane.id)
     recalculate_lane(db, session=session, lane=lane, slots=slots, now=now)
     db.commit()
     db.refresh(lane_break)
     return lane_break
+
+
+def end_live_break(
+    db: Session,
+    *,
+    session_id: int,
+    lane_id: int,
+    break_id: int,
+    actor: User,
+    now: datetime,
+) -> LaneBreak:
+    return _close_live_break(
+        db,
+        session_id=session_id,
+        lane_id=lane_id,
+        break_id=break_id,
+        actor=actor,
+        now=now,
+        cancel=False,
+    )
 
 
 def cancel_live_break(
@@ -398,45 +546,15 @@ def cancel_live_break(
     actor: User,
     now: datetime,
 ) -> LaneBreak:
-    from app.services.queue_projection import lock_lane_slots, recalculate_lane
-
-    session, lane = resolve_staff_lane(
-        db, session_id=session_id, lane_id=lane_id, user=actor
-    )
-    ensure_session_active(session)
-
-    lock_lane(db, lane.id)
-    lane_break = _get_live_break_for_update(db, lane=lane, break_id=break_id)
-    if lane_break.status == LiveBreakStatus.PENDING.value:
-        lane_break.status = LiveBreakStatus.CANCELLED.value
-        lane_break.updated_at = now
-    elif lane_break.status == LiveBreakStatus.ACTIVE.value:
-        if lane_break.ends_at is not None and lane_break.ends_at <= now:
-            raise live_break_closed(LiveBreakStatus.ENDED.value)
-        starts_at = lane_break.starts_at or now
-        lane_break.status = LiveBreakStatus.CANCELLED.value
-        lane_break.ends_at = max(now, starts_at)
-        lane_break.updated_at = now
-    else:
-        raise live_break_closed(lane_break.status or "")
-
-    record_queue_event(
+    return _close_live_break(
         db,
-        session_id=session.id,
-        lane_id=lane.id,
-        slot_id=None,
-        event_type=QueueEventType.LIVE_BREAK_CANCEL,
-        actor_id=actor.id,
+        session_id=session_id,
+        lane_id=lane_id,
+        break_id=break_id,
+        actor=actor,
         now=now,
-        delta_minutes=lane_break.duration_mins,
-        reason=lane_break.note,
+        cancel=True,
     )
-    refresh_lane_breaks(db, lane)
-    slots = lock_lane_slots(db, lane.id)
-    recalculate_lane(db, session=session, lane=lane, slots=slots, now=now)
-    db.commit()
-    db.refresh(lane_break)
-    return lane_break
 
 
 def activate_pending_live_break(

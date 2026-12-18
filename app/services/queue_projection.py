@@ -24,10 +24,10 @@ from app.services.access import (
     slot_not_booked,
 )
 from app.services.live_breaks import (
+    BreakViewState,
     expire_finished_live_breaks,
-    get_active_live_break_end,
+    get_effective_break_end,
     lane_break_view_state,
-    pending_live_break_end,
 )
 from app.services.no_show_sweep import sweep_lane_no_shows
 from app.services.queue_engine import LaneProjection, ProjectionSlot, project_lane
@@ -40,10 +40,7 @@ class LaneQueueSnapshot:
     slots: list[Slot]
     projection: LaneProjection
     now: datetime
-    on_break: bool
-    break_ends_at: datetime | None
-    break_status: str | None
-    pending_break_ends_at: datetime | None
+    break_state: BreakViewState
 
 
 @dataclass
@@ -55,10 +52,7 @@ class StudentLiveSnapshot:
     estimated_start: datetime | None
     slot_in_progress: bool
     current_projected_end: datetime | None
-    on_break: bool
-    break_ends_at: datetime | None
-    break_status: str | None
-    pending_break_ends_at: datetime | None
+    break_state: BreakViewState
 
 
 def lock_lane_slots(db: Session, lane_id: int) -> list[Slot]:
@@ -95,20 +89,8 @@ def recalculate_lane(
     now: datetime,
 ) -> LaneProjection:
     expire_finished_live_breaks(db, session=session, lane=lane, now=now)
-    active_break_end = get_active_live_break_end(lane, now)
-    _, pending_break_end = pending_live_break_end(
-        lane,
-        slots=slots,
-        now=now,
-        slot_duration_mins=session.slot_duration_mins,
-    )
-    break_end = max(
-        (
-            value
-            for value in (active_break_end, pending_break_end)
-            if value is not None
-        ),
-        default=None,
+    break_end = get_effective_break_end(
+        lane, slots=slots, session=session, now=now
     )
     projection = project_lane(
         [_projection_slot(slot) for slot in slots],
@@ -143,12 +125,9 @@ def get_lane_queue(
     projection = recalculate_lane(
         db, session=session, lane=lane, slots=slots, now=now
     )
-    (
-        on_break,
-        break_ends_at,
-        break_status,
-        pending_break_ends_at,
-    ) = lane_break_view_state(lane, slots=slots, session=session, now=now)
+    break_state = lane_break_view_state(
+        lane, slots=slots, session=session, now=now
+    )
     db.commit()
     return LaneQueueSnapshot(
         session=session,
@@ -156,10 +135,7 @@ def get_lane_queue(
         slots=slots,
         projection=projection,
         now=now,
-        on_break=on_break,
-        break_ends_at=break_ends_at,
-        break_status=break_status,
-        pending_break_ends_at=pending_break_ends_at,
+        break_state=break_state,
     )
 
 
@@ -198,12 +174,9 @@ def get_student_live_view(
     projection = recalculate_lane(
         db, session=session, lane=lane, slots=slots, now=now
     )
-    (
-        on_break,
-        break_ends_at,
-        break_status,
-        pending_break_ends_at,
-    ) = lane_break_view_state(lane, slots=slots, session=session, now=now)
+    break_state = lane_break_view_state(
+        lane, slots=slots, session=session, now=now
+    )
 
     if target.status in TERMINAL_SLOT_STATUS_VALUES:
         position: int | None = None
@@ -227,8 +200,5 @@ def get_student_live_view(
         estimated_start=estimated_start,
         slot_in_progress=slot_in_progress,
         current_projected_end=current_projected_end,
-        on_break=on_break,
-        break_ends_at=break_ends_at,
-        break_status=break_status,
-        pending_break_ends_at=pending_break_ends_at,
+        break_state=break_state,
     )

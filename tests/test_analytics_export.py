@@ -1078,6 +1078,214 @@ def test_ta_consistency_view_math_and_strict_15pp_threshold(client, clock) -> No
     ]
 
 
+def test_ta_analytics_and_consistency_attribute_grades_by_actual_evaluator(
+    client, clock
+) -> None:
+    env = _bootstrap(
+        client,
+        clock,
+        rubric=[("Code", 10, 50), ("Viva", 10, 50)],
+        ta_suffixes=["one", "two", "three"],
+    )
+    lane_a, lane_b, lane_c = env["lanes"]
+    students = {
+        "a1": _register_student(client, "a1"),
+        "a2": _register_student(client, "a2"),
+        "b1": _register_student(client, "b1"),
+    }
+    _book(client, env["session_id"], lane_a["slots"][0]["id"], students["a1"][1])
+    _book(client, env["session_id"], lane_a["slots"][1]["id"], students["a2"][1])
+    _book(client, env["session_id"], lane_b["slots"][0]["id"], students["b1"][1])
+
+    _activate(client, env, clock)
+    _check_in(
+        client,
+        env["session_id"],
+        lane_a["slots"][0]["id"],
+        students["a1"][1],
+        clock,
+        at_minutes=1,
+    )
+    _check_in(
+        client,
+        env["session_id"],
+        lane_b["slots"][0]["id"],
+        students["b1"][1],
+        clock,
+        at_minutes=1,
+    )
+    _start(
+        client,
+        env["session_id"],
+        lane_a["slots"][0]["id"],
+        env["instructor_headers"],
+        clock,
+        at_minutes=2,
+    )
+    _start(
+        client,
+        env["session_id"],
+        lane_b["slots"][0]["id"],
+        lane_b["ta_headers"],
+        clock,
+        at_minutes=2,
+    )
+    _complete(
+        client,
+        env["session_id"],
+        lane_a["slots"][0]["id"],
+        env["instructor_headers"],
+        clock,
+        at_minutes=5,
+        criterion_scores=_scores(env, {"Code": 2, "Viva": 2}),
+    )
+    _complete(
+        client,
+        env["session_id"],
+        lane_b["slots"][0]["id"],
+        lane_b["ta_headers"],
+        clock,
+        at_minutes=5,
+        criterion_scores=_scores(env, {"Code": 6, "Viva": 6}),
+    )
+    _check_in(
+        client,
+        env["session_id"],
+        lane_a["slots"][1]["id"],
+        students["a2"][1],
+        clock,
+        at_minutes=6,
+    )
+    _start(
+        client,
+        env["session_id"],
+        lane_a["slots"][1]["id"],
+        lane_a["ta_headers"],
+        clock,
+        at_minutes=6,
+    )
+    _complete(
+        client,
+        env["session_id"],
+        lane_a["slots"][1]["id"],
+        lane_a["ta_headers"],
+        clock,
+        at_minutes=10,
+        criterion_scores=_scores(env, {"Code": 10, "Viva": 10}),
+    )
+    _complete_session(client, env, clock, at_minutes=15)
+
+    analytics = _analytics(client, env["session_id"], env["instructor_headers"])
+    assert analytics.status_code == 200, analytics.text
+    body = analytics.json()
+    assert body["score_distribution"] == {
+        "count": 3,
+        "mean": 60.0,
+        "median": 60.0,
+        "min": 20.0,
+        "max": 100.0,
+    }
+    assert body["per_ta"] == [
+        {
+            "ta_id": lane_a["ta_id"],
+            "ta_full_name": "TA One",
+            "lane_id": lane_a["id"],
+            "lane_order": 1,
+            "evaluation_count": 1,
+            "average_final_score": 100.0,
+            "average_raw_weighted_score": 100.0,
+            "average_awarded_percent": 100.0,
+        },
+        {
+            "ta_id": lane_b["ta_id"],
+            "ta_full_name": "TA Two",
+            "lane_id": lane_b["id"],
+            "lane_order": 2,
+            "evaluation_count": 1,
+            "average_final_score": 60.0,
+            "average_raw_weighted_score": 60.0,
+            "average_awarded_percent": 60.0,
+        },
+        {
+            "ta_id": lane_c["ta_id"],
+            "ta_full_name": "TA Three",
+            "lane_id": lane_c["id"],
+            "lane_order": 3,
+            "evaluation_count": 0,
+            "average_final_score": None,
+            "average_raw_weighted_score": None,
+            "average_awarded_percent": None,
+        },
+    ]
+
+    consistency = client.get(
+        f"/api/v1/sessions/{env['session_id']}/analytics/ta-consistency",
+        headers=env["instructor_headers"],
+    )
+    assert consistency.status_code == 200, consistency.text
+    consistency_body = consistency.json()
+    assert consistency_body["session_mean_final_score"] == 80.0
+    assert consistency_body["overall_by_ta"] == [
+        {
+            "ta_id": lane_a["ta_id"],
+            "ta_full_name": "TA One",
+            "lane_id": lane_a["id"],
+            "lane_order": 1,
+            "evaluation_count": 1,
+            "average_final_score": 100.0,
+            "deviation_percentage_points": 20.0,
+            "flagged": True,
+        },
+        {
+            "ta_id": lane_b["ta_id"],
+            "ta_full_name": "TA Two",
+            "lane_id": lane_b["id"],
+            "lane_order": 2,
+            "evaluation_count": 1,
+            "average_final_score": 60.0,
+            "deviation_percentage_points": -20.0,
+            "flagged": True,
+        },
+        {
+            "ta_id": lane_c["ta_id"],
+            "ta_full_name": "TA Three",
+            "lane_id": lane_c["id"],
+            "lane_order": 3,
+            "evaluation_count": 0,
+            "average_final_score": None,
+            "deviation_percentage_points": None,
+            "flagged": False,
+        },
+    ]
+    assert [
+        (
+            criterion["title"],
+            criterion["session_mean_awarded_percent"],
+            [
+                (
+                    cell["evaluation_count"],
+                    cell["average_awarded_percent"],
+                    cell["deviation_percentage_points"],
+                    cell["flagged"],
+                )
+                for cell in criterion["by_ta"]
+            ],
+        )
+        for criterion in consistency_body["criteria"]
+    ] == [
+        (
+            "Code",
+            80.0,
+            [(1, 100.0, 20.0, True), (1, 60.0, -20.0, True), (0, None, None, False)],
+        ),
+        (
+            "Viva",
+            80.0,
+            [(1, 100.0, 20.0, True), (1, 60.0, -20.0, True), (0, None, None, False)],
+        ),
+    ]
+
+
 def test_csv_grade_export_headers_rows_escaping_and_no_show_blanks(
     client, clock
 ) -> None:

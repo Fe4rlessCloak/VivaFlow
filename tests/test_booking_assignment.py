@@ -1,8 +1,12 @@
 import threading
-from concurrent.futures import ThreadPoolExecutor
+import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from contextlib import contextmanager
 
 from fastapi.testclient import TestClient
+from sqlalchemy import text
 
+from app.db.session import engine
 from app.models.user import Role
 from tests.helpers import (
     assert_error_envelope,
@@ -849,3 +853,386 @@ def test_manual_assignment_is_owner_only_and_open_only(
     slots_by_id = {slot["id"]: slot for slot in owner_view.json()["slots"]}
     assert slots_by_id[first_slot_id]["status"] == "open"
     assert slots_by_id[first_slot_id]["student_id"] is None
+
+
+def test_student_reads_own_booked_slot_while_open_and_can_cancel(
+    client, clock
+) -> None:
+    instructor_headers = _setup_instructor(client, clock)
+    session = _create_open_session(client, clock, instructor_headers)
+    student_a, student_a_headers = _register_and_login_student(client, "own")
+    student_b, student_b_headers = _register_and_login_student(client, "peer")
+    slot_ids = _free_slot_ids(client, student_a_headers, session["id"])
+    self_slot_id, assigned_slot_id = slot_ids[0], slot_ids[1]
+    own_slot_url = f"/api/v1/sessions/{session['id']}/me/slot"
+
+    booked = client.post(
+        f"/api/v1/sessions/{session['id']}/slots/{self_slot_id}/book",
+        headers=student_a_headers,
+    )
+    assert booked.status_code == 200, booked.text
+
+    own = client.get(own_slot_url, headers=student_a_headers)
+    assert own.status_code == 200, own.text
+    body = own.json()
+    assert body["id"] == self_slot_id
+    assert body["session_id"] == session["id"]
+    assert body["student_id"] == student_a["id"]
+    assert body["status"] == "waiting"
+    assert body["lane_id"] in {lane["id"] for lane in session["lanes"]}
+
+    other = client.get(own_slot_url, headers=student_b_headers)
+    assert_error_envelope(other, 404, "slot_not_booked")
+    assert str(student_a["id"]) not in other.text.replace(
+        str(student_b["id"]), ""
+    )
+
+    cancelled = client.delete(
+        f"/api/v1/sessions/{session['id']}/slots/{self_slot_id}/booking",
+        headers=student_a_headers,
+    )
+    assert cancelled.status_code == 200, cancelled.text
+
+    assigned = client.put(
+        f"/api/v1/sessions/{session['id']}/slots/{assigned_slot_id}/assignment",
+        headers=instructor_headers,
+        json={"student_id": student_a["id"]},
+    )
+    assert assigned.status_code == 200, assigned.text
+    own_assigned = client.get(own_slot_url, headers=student_a_headers)
+    assert own_assigned.status_code == 200, own_assigned.text
+    assert own_assigned.json()["id"] == assigned_slot_id
+    assert own_assigned.json()["student_id"] == student_a["id"]
+
+    auto = client.post(
+        f"/api/v1/sessions/{session['id']}/auto-assign",
+        headers=instructor_headers,
+        json={"entries": [student_b["registration_number"]]},
+    )
+    assert auto.status_code == 200, auto.text
+    auto_entry = auto.json()["entries"][0]
+    assert auto_entry["outcome"] == "assigned"
+    auto_slot_id = auto_entry["slot_id"]
+    own_auto = client.get(own_slot_url, headers=student_b_headers)
+    assert own_auto.status_code == 200, own_auto.text
+    assert own_auto.json()["id"] == auto_slot_id
+    assert own_auto.json()["student_id"] == student_b["id"]
+    cancel_auto = client.delete(
+        f"/api/v1/sessions/{session['id']}/slots/{auto_slot_id}/booking",
+        headers=student_b_headers,
+    )
+    assert cancel_auto.status_code == 200, cancel_auto.text
+
+
+def test_student_own_slot_endpoint_is_read_only_across_lifecycle_and_scoped(
+    client, clock
+) -> None:
+    instructor_headers = _setup_instructor(client, clock)
+    student, student_headers = _register_and_login_student(client, "ownlife")
+    _, peer_headers = _register_and_login_student(client, "ownpeer")
+
+    draft = client.post(
+        "/api/v1/sessions",
+        headers=instructor_headers,
+        json=session_payload(),
+    )
+    assert draft.status_code == 201, draft.text
+    draft_url = f"/api/v1/sessions/{draft.json()['id']}/me/slot"
+    draft_read = client.get(draft_url, headers=student_headers)
+    assert_error_envelope(draft_read, 404, "session_not_found")
+
+    session = _create_open_session(client, clock, instructor_headers)
+    ta_headers = _ta_headers(client, "one")
+    own_slot_url = f"/api/v1/sessions/{session['id']}/me/slot"
+    slot_ids = _free_slot_ids(client, student_headers, session["id"])
+    slot_id = slot_ids[0]
+    booked = client.post(
+        f"/api/v1/sessions/{session['id']}/slots/{slot_id}/book",
+        headers=student_headers,
+    )
+    assert booked.status_code == 200, booked.text
+
+    unauth = client.get(own_slot_url)
+    assert_error_envelope(unauth, 401, "not_authenticated")
+    for headers in (instructor_headers, ta_headers):
+        forbidden = client.get(own_slot_url, headers=headers)
+        assert_error_envelope(forbidden, 403, "forbidden")
+    peer_read = client.get(own_slot_url, headers=peer_headers)
+    assert_error_envelope(peer_read, 404, "slot_not_booked")
+    missing_session = client.get(
+        "/api/v1/sessions/999999/me/slot", headers=student_headers
+    )
+    assert_error_envelope(missing_session, 404, "session_not_found")
+
+    started = client.post(
+        f"/api/v1/sessions/{session['id']}/start",
+        headers=instructor_headers,
+    )
+    assert started.status_code == 200, started.text
+    active_read = client.get(own_slot_url, headers=student_headers)
+    assert active_read.status_code == 200, active_read.text
+    assert active_read.json()["id"] == slot_id
+    assert active_read.json()["status"] == "waiting"
+
+    no_show = client.post(
+        f"/api/v1/sessions/{session['id']}/slots/{slot_id}/no-show",
+        headers=instructor_headers,
+        json={"reason": "Absent"},
+    )
+    assert no_show.status_code == 200, no_show.text
+    completed = client.post(
+        f"/api/v1/sessions/{session['id']}/complete",
+        headers=instructor_headers,
+    )
+    assert completed.status_code == 200, completed.text
+    completed_read = client.get(own_slot_url, headers=student_headers)
+    assert completed_read.status_code == 200, completed_read.text
+    assert completed_read.json()["id"] == slot_id
+    assert completed_read.json()["status"] == "no_show"
+    assert completed_read.json()["student_id"] == student["id"]
+
+
+@contextmanager
+def _lock_slot_row(slot_id: int):
+    connection = engine.connect()
+    transaction = connection.begin()
+    try:
+        connection.execute(
+            text("SELECT id FROM slots WHERE id = :slot_id FOR UPDATE"),
+            {"slot_id": slot_id},
+        )
+        yield
+    finally:
+        transaction.rollback()
+        connection.close()
+
+
+def _wait_for_slot_lock_waiter(timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    with engine.connect() as connection:
+        while time.monotonic() < deadline:
+            waiting = connection.scalar(
+                text(
+                    "SELECT count(*) FROM pg_locks l "
+                    "JOIN pg_stat_activity a ON a.pid = l.pid "
+                    "WHERE NOT l.granted "
+                    "AND l.locktype = 'transactionid' "
+                    "AND a.datname = current_database()"
+                )
+            )
+            if waiting:
+                return
+            time.sleep(0.01)
+    raise AssertionError(
+        "Timed out waiting for request to block on the slots row lock."
+    )
+
+
+def _parallel_request(app, method: str, url: str, **kwargs):
+    with TestClient(app) as parallel_client:
+        return parallel_client.request(method, url, **kwargs)
+
+
+def _assert_still_blocked(future, message: str) -> None:
+    try:
+        future.result(timeout=0.5)
+    except FutureTimeoutError:
+        return
+    raise AssertionError(message)
+
+
+def test_activation_waits_for_inflight_booking_before_committing(
+    client, app, clock
+) -> None:
+    instructor_headers = _setup_instructor(client, clock)
+    session = _create_open_session(client, clock, instructor_headers)
+    student, student_headers = _register_and_login_student(client, "actbook")
+    slot_ids = _free_slot_ids(client, student_headers, session["id"])
+    target_slot_id = slot_ids[0]
+    book_url = (
+        f"/api/v1/sessions/{session['id']}/slots/{target_slot_id}/book"
+    )
+    start_url = f"/api/v1/sessions/{session['id']}/start"
+
+    pool = ThreadPoolExecutor(max_workers=2)
+    try:
+        with _lock_slot_row(target_slot_id):
+            booking_future = pool.submit(
+                _parallel_request,
+                app,
+                "POST",
+                book_url,
+                headers=student_headers,
+            )
+            _wait_for_slot_lock_waiter()
+            start_future = pool.submit(
+                _parallel_request,
+                app,
+                "POST",
+                start_url,
+                headers=instructor_headers,
+            )
+            _assert_still_blocked(
+                start_future,
+                "Activation committed while a Slot booking was still in flight.",
+            )
+        booking_response = booking_future.result(timeout=10)
+        start_response = start_future.result(timeout=10)
+    finally:
+        pool.shutdown(wait=True)
+
+    assert booking_response.status_code == 200, booking_response.text
+    assert start_response.status_code == 200, start_response.text
+    assert booking_response.json()["status"] == "waiting"
+    assert start_response.json()["status"] == "active"
+
+    owner_view = client.get(
+        f"/api/v1/sessions/{session['id']}", headers=instructor_headers
+    )
+    assert owner_view.status_code == 200, owner_view.text
+    slots_by_id = {slot["id"]: slot for slot in owner_view.json()["slots"]}
+    assert slots_by_id[target_slot_id]["status"] == "waiting"
+    assert slots_by_id[target_slot_id]["student_id"] == student["id"]
+
+    late_book = client.post(
+        f"/api/v1/sessions/{session['id']}/slots/{slot_ids[1]}/book",
+        headers=student_headers,
+    )
+    assert_error_envelope(late_book, 409, "session_not_open")
+    late_cancel = client.delete(
+        f"/api/v1/sessions/{session['id']}/slots/{target_slot_id}/booking",
+        headers=student_headers,
+    )
+    assert_error_envelope(late_cancel, 409, "session_not_open")
+
+
+def test_activation_waits_for_inflight_cancel_before_committing(
+    client, app, clock
+) -> None:
+    instructor_headers = _setup_instructor(client, clock)
+    session = _create_open_session(client, clock, instructor_headers)
+    student, student_headers = _register_and_login_student(client, "actcancel")
+    slot_ids = _free_slot_ids(client, student_headers, session["id"])
+    target_slot_id = slot_ids[0]
+    booked = client.post(
+        f"/api/v1/sessions/{session['id']}/slots/{target_slot_id}/book",
+        headers=student_headers,
+    )
+    assert booked.status_code == 200, booked.text
+    cancel_url = (
+        f"/api/v1/sessions/{session['id']}/slots/{target_slot_id}/booking"
+    )
+    start_url = f"/api/v1/sessions/{session['id']}/start"
+
+    pool = ThreadPoolExecutor(max_workers=2)
+    try:
+        with _lock_slot_row(target_slot_id):
+            cancel_future = pool.submit(
+                _parallel_request,
+                app,
+                "DELETE",
+                cancel_url,
+                headers=student_headers,
+            )
+            _wait_for_slot_lock_waiter()
+            start_future = pool.submit(
+                _parallel_request,
+                app,
+                "POST",
+                start_url,
+                headers=instructor_headers,
+            )
+            _assert_still_blocked(
+                start_future,
+                "Activation committed while a Slot cancel was still in flight.",
+            )
+        cancel_response = cancel_future.result(timeout=10)
+        start_response = start_future.result(timeout=10)
+    finally:
+        pool.shutdown(wait=True)
+
+    assert cancel_response.status_code == 200, cancel_response.text
+    assert cancel_response.json()["status"] == "open"
+    assert start_response.status_code == 200, start_response.text
+    assert start_response.json()["status"] == "active"
+
+    owner_view = client.get(
+        f"/api/v1/sessions/{session['id']}", headers=instructor_headers
+    )
+    assert owner_view.status_code == 200, owner_view.text
+    slots_by_id = {slot["id"]: slot for slot in owner_view.json()["slots"]}
+    assert slots_by_id[target_slot_id]["status"] == "open"
+    assert slots_by_id[target_slot_id]["student_id"] is None
+
+    late_cancel = client.delete(cancel_url, headers=student_headers)
+    assert_error_envelope(late_cancel, 409, "session_not_open")
+
+
+def test_activation_waits_for_inflight_reassignment_before_committing(
+    client, app, clock
+) -> None:
+    instructor_headers = _setup_instructor(client, clock)
+    session = _create_open_session(client, clock, instructor_headers)
+    student, student_headers = _register_and_login_student(client, "actassign")
+    slot_ids = _free_slot_ids(client, student_headers, session["id"])
+    first_slot_id, target_slot_id = slot_ids[0], slot_ids[1]
+    booked = client.post(
+        f"/api/v1/sessions/{session['id']}/slots/{first_slot_id}/book",
+        headers=student_headers,
+    )
+    assert booked.status_code == 200, booked.text
+    assign_url = (
+        f"/api/v1/sessions/{session['id']}/slots/{target_slot_id}/assignment"
+    )
+    start_url = f"/api/v1/sessions/{session['id']}/start"
+
+    pool = ThreadPoolExecutor(max_workers=2)
+    try:
+        with _lock_slot_row(target_slot_id):
+            assign_future = pool.submit(
+                _parallel_request,
+                app,
+                "PUT",
+                assign_url,
+                headers=instructor_headers,
+                json={"student_id": student["id"]},
+            )
+            _wait_for_slot_lock_waiter()
+            start_future = pool.submit(
+                _parallel_request,
+                app,
+                "POST",
+                start_url,
+                headers=instructor_headers,
+            )
+            _assert_still_blocked(
+                start_future,
+                "Activation committed while a manual assignment was still in flight.",
+            )
+        assign_response = assign_future.result(timeout=10)
+        start_response = start_future.result(timeout=10)
+    finally:
+        pool.shutdown(wait=True)
+
+    assert assign_response.status_code == 200, assign_response.text
+    assert assign_response.json()["id"] == target_slot_id
+    assert assign_response.json()["student_id"] == student["id"]
+    assert start_response.status_code == 200, start_response.text
+    assert start_response.json()["status"] == "active"
+
+    owner_view = client.get(
+        f"/api/v1/sessions/{session['id']}", headers=instructor_headers
+    )
+    assert owner_view.status_code == 200, owner_view.text
+    slots_by_id = {slot["id"]: slot for slot in owner_view.json()["slots"]}
+    assert slots_by_id[first_slot_id]["status"] == "open"
+    assert slots_by_id[first_slot_id]["student_id"] is None
+    assert slots_by_id[target_slot_id]["status"] == "waiting"
+    assert slots_by_id[target_slot_id]["student_id"] == student["id"]
+
+    late_assign = client.put(
+        f"/api/v1/sessions/{session['id']}/slots/{slot_ids[2]}/assignment",
+        headers=instructor_headers,
+        json={"student_id": student["id"]},
+    )
+    assert_error_envelope(late_assign, 409, "session_not_open")

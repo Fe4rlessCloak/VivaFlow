@@ -5,7 +5,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
-from app.models.session import Slot, SlotStatus
+from app.models.session import SessionStatus, Slot, SlotStatus
 from app.models.user import Role, User
 from app.services.access import (
     slot_not_booked,
@@ -13,6 +13,7 @@ from app.services.access import (
     get_owned_session,
     get_session,
     get_session_slot,
+    session_not_found,
 )
 
 
@@ -57,6 +58,39 @@ def is_session_student_conflict(exc: IntegrityError) -> bool:
     return constraint_name == "uq_slots_session_student"
 
 
+def _commit_booking(db: Session, slot: Slot) -> Slot:
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        if is_session_student_conflict(exc):
+            raise already_booked() from exc
+        raise slot_not_available() from exc
+    db.refresh(slot)
+    return slot
+
+
+def get_own_slot(
+    db: Session,
+    *,
+    session_id: int,
+    student: User,
+) -> Slot:
+    """Return a student's own booked Slot across read-only lifecycle states."""
+    session = get_session(db, session_id)
+    if session.status == SessionStatus.DRAFT.value:
+        raise session_not_found()
+    slot = db.scalar(
+        select(Slot).where(
+            Slot.session_id == session.id,
+            Slot.student_id == student.id,
+        )
+    )
+    if slot is None:
+        raise slot_not_booked()
+    return slot
+
+
 def book_slot(
     db: Session,
     *,
@@ -65,7 +99,7 @@ def book_slot(
     student: User,
     now: datetime,
 ) -> Slot:
-    session = get_session(db, session_id)
+    session = get_session(db, session_id, lock=True)
     ensure_session_open(session)
     slot = get_session_slot(db, session.id, slot_id, lock=True)
 
@@ -84,15 +118,7 @@ def book_slot(
         raise already_booked()
 
     mark_slot_booked(slot, student.id, now)
-    try:
-        db.commit()
-    except IntegrityError as exc:
-        db.rollback()
-        if is_session_student_conflict(exc):
-            raise already_booked() from exc
-        raise slot_not_available() from exc
-    db.refresh(slot)
-    return slot
+    return _commit_booking(db, slot)
 
 
 def cancel_slot(
@@ -103,7 +129,7 @@ def cancel_slot(
     student: User,
     now: datetime,
 ) -> Slot:
-    session = get_session(db, session_id)
+    session = get_session(db, session_id, lock=True)
     ensure_session_open(session)
     slot = get_session_slot(db, session.id, slot_id, lock=True)
 
@@ -128,7 +154,7 @@ def assign_slot(
     student_id: int,
     now: datetime,
 ) -> Slot:
-    session = get_owned_session(db, session_id, instructor)
+    session = get_owned_session(db, session_id, instructor, lock=True)
     ensure_session_open(session)
 
     student = db.get(User, student_id)
@@ -163,12 +189,4 @@ def assign_slot(
         db.flush()
 
     mark_slot_booked(slot, student.id, now)
-    try:
-        db.commit()
-    except IntegrityError as exc:
-        db.rollback()
-        if is_session_student_conflict(exc):
-            raise already_booked() from exc
-        raise slot_not_available() from exc
-    db.refresh(slot)
-    return slot
+    return _commit_booking(db, slot)

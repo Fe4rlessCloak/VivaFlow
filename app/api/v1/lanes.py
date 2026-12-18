@@ -33,7 +33,7 @@ def _ta_already_assigned() -> AppError:
     return AppError(
         409,
         "ta_already_assigned",
-        "This TA already has a Lane in the session.",
+        "This TA already has a Lane in the Evaluation Session.",
     )
 
 

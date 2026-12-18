@@ -227,7 +227,7 @@ def start_session(
     now: Now,
     current_user: InstructorUser,
 ) -> SessionRead:
-    session = get_owned_session(db, session_id, current_user)
+    session = get_owned_session(db, session_id, current_user, lock=True)
     ensure_transition(session, SessionStatus.OPEN, SessionStatus.ACTIVE)
     session.status = SessionStatus.ACTIVE.value
     session.updated_at = now
