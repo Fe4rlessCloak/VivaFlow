@@ -1,7 +1,9 @@
-from datetime import timedelta
+from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Response
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
@@ -16,8 +18,11 @@ from app.models.session import (
     LaneBreak,
     RubricCriterion,
     SessionStatus,
+    Slot,
+    SlotStatus,
 )
 from app.models.user import Role, User
+from app.services.scheduling import BreakSpec, generate_lane_slots
 from app.schemas.session import (
     LaneBreakCreate,
     LaneBreakRead,
@@ -25,6 +30,7 @@ from app.schemas.session import (
     LaneCreate,
     LaneRead,
     LaneUpdate,
+    PenaltyTier,
     RubricConfigResponse,
     RubricCriterionCreate,
     RubricCriterionRead,
@@ -50,6 +56,18 @@ def _ensure_draft(session: EvaluationSession) -> None:
             409,
             "session_not_draft",
             "Evaluation session configuration can only be changed while draft.",
+        )
+
+
+def _ensure_transition(
+    session: EvaluationSession, expected: SessionStatus, target: SessionStatus
+) -> None:
+    if session.status != expected.value:
+        raise AppError(
+            409,
+            "invalid_session_transition",
+            f"Cannot transition Evaluation Session from '{session.status}' "
+            f"to '{target.value}'.",
         )
 
 
@@ -169,6 +187,41 @@ def delete_session(
     db.delete(session)
     db.commit()
     return Response(status_code=204)
+
+
+@router.post("/{session_id}/publish", response_model=SessionRead)
+def publish_session(
+    session_id: int,
+    db: DbSession,
+    now: Now,
+    current_user: InstructorUser,
+) -> SessionRead:
+    session = _get_owned_session(db, session_id, current_user)
+    _ensure_transition(session, SessionStatus.DRAFT, SessionStatus.OPEN)
+    slot_plan = _validate_publishable(session)
+    for lane in session.lanes:
+        for slot_number, scheduled_start in slot_plan[lane.id]:
+            db.add(
+                Slot(
+                    session_id=session.id,
+                    lane_id=lane.id,
+                    student_id=None,
+                    slot_number=slot_number,
+                    queue_position=slot_number,
+                    scheduled_start=scheduled_start,
+                    estimated_start=scheduled_start,
+                    status=SlotStatus.OPEN.value,
+                    requeue_count=0,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+    session.status = SessionStatus.OPEN.value
+    session.updated_at = now
+    db.commit()
+    db.expire(session, ["slots"])
+    db.refresh(session)
+    return SessionRead.model_validate(session)
 
 
 @router.get("/{session_id}/rubric-criteria", response_model=RubricConfigResponse)
@@ -569,6 +622,92 @@ def delete_lane_break(
     db.delete(lane_break)
     db.commit()
     return Response(status_code=204)
+
+
+def _validate_publishable(
+    session: EvaluationSession,
+) -> dict[int, list[tuple[int, datetime]]]:
+    if not session.lanes:
+        raise AppError(
+            422,
+            "no_lanes",
+            "At least one TA/Lane is required to publish an Evaluation Session.",
+        )
+    if session.rubric_weight_total != Decimal("100"):
+        raise AppError(
+            422,
+            "rubric_weights_not_100",
+            "Rubric Criterion weights must total exactly 100%.",
+            details={"weight_total": float(session.rubric_weight_total)},
+        )
+    if not _stored_penalty_tiers_valid(session.penalty_tiers):
+        raise AppError(
+            422,
+            "invalid_penalty_tiers",
+            "Late Penalty tiers are invalid.",
+        )
+    if session.submission_deadline is None:
+        raise AppError(
+            422,
+            "submission_deadline_required",
+            "Submission Deadline is required to publish an Evaluation Session.",
+        )
+
+    slot_plan: dict[int, list[tuple[int, datetime]]] = {}
+    for lane in session.lanes:
+        break_specs: list[BreakSpec] = []
+        for lane_break in lane.breaks:
+            try:
+                _validate_break_against_session(
+                    session,
+                    after_slot_number=lane_break.after_slot_number,
+                    duration_mins=lane_break.duration_mins,
+                    starts_at=lane_break.starts_at,
+                    ends_at=lane_break.ends_at,
+                )
+            except AppError as exc:
+                raise AppError(
+                    422,
+                    "invalid_scheduled_break",
+                    "Scheduled Breaks must fit within the session window.",
+                ) from exc
+            break_specs.append(
+                BreakSpec(
+                    after_slot_number=lane_break.after_slot_number,
+                    duration_mins=lane_break.duration_mins,
+                    starts_at=lane_break.starts_at,
+                    ends_at=lane_break.ends_at,
+                )
+            )
+        lane_slots = generate_lane_slots(
+            window_start=session.start_time,
+            window_end=session.end_time,
+            slot_duration_mins=session.slot_duration_mins,
+            breaks=break_specs,
+        )
+        if not lane_slots:
+            raise AppError(
+                422,
+                "window_too_short",
+                "The session window cannot fit at least one Slot for every Lane.",
+            )
+        slot_plan[lane.id] = lane_slots
+    return slot_plan
+
+
+def _stored_penalty_tiers_valid(tiers: object) -> bool:
+    if not isinstance(tiers, list):
+        return False
+    previous: int | None = None
+    for item in tiers:
+        try:
+            tier = PenaltyTier.model_validate(item)
+        except ValidationError:
+            return False
+        if previous is not None and tier.min_late_minutes <= previous:
+            return False
+        previous = tier.min_late_minutes
+    return True
 
 
 def _rubric_response(session: EvaluationSession) -> RubricConfigResponse:

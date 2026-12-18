@@ -11,7 +11,7 @@ from pydantic import (
     model_validator,
 )
 
-from app.models.session import BreakType, SessionStatus
+from app.models.session import BreakType, SessionStatus, SlotStatus
 
 
 class StrictRequest(BaseModel):
@@ -330,6 +330,27 @@ class LaneRead(BaseModel):
     updated_at: datetime
 
 
+class SlotRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    session_id: int
+    lane_id: int
+    student_id: int | None
+    slot_number: int
+    queue_position: int
+    scheduled_start: datetime
+    estimated_start: datetime | None
+    check_in_time: datetime | None
+    submission_time: datetime | None
+    actual_start: datetime | None
+    actual_end: datetime | None
+    status: SlotStatus
+    requeue_count: int
+    created_at: datetime
+    updated_at: datetime
+
+
 class SessionRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -349,5 +370,6 @@ class SessionRead(BaseModel):
     rubric_criteria: list[RubricCriterionRead]
     rubric_weight_total: float
     lanes: list[LaneRead]
+    slots: list[SlotRead]
     created_at: datetime
     updated_at: datetime
