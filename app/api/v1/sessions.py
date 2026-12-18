@@ -572,7 +572,12 @@ def create_lane_break(
     session = _get_owned_session(db, session_id, current_user)
     _ensure_draft(session)
     lane = _get_lane(db, session, lane_id)
-    if len(lane.breaks) >= 2:
+    scheduled_breaks = [
+        lane_break
+        for lane_break in lane.breaks
+        if lane_break.break_type == BreakType.SCHEDULED.value
+    ]
+    if len(scheduled_breaks) >= 2:
         raise AppError(
             409,
             "break_limit_exceeded",
@@ -750,6 +755,8 @@ def _validate_publishable(
     for lane in session.lanes:
         break_specs: list[BreakSpec] = []
         for lane_break in lane.breaks:
+            if lane_break.break_type != BreakType.SCHEDULED.value:
+                continue
             try:
                 _validate_break_against_session(
                     session,
@@ -910,7 +917,9 @@ def _get_lane(db: Session, session: EvaluationSession, lane_id: int) -> Lane:
 def _get_break(db: Session, lane: Lane, break_id: int) -> LaneBreak:
     lane_break = db.scalar(
         select(LaneBreak).where(
-            LaneBreak.id == break_id, LaneBreak.lane_id == lane.id
+            LaneBreak.id == break_id,
+            LaneBreak.lane_id == lane.id,
+            LaneBreak.break_type == BreakType.SCHEDULED.value,
         )
     )
     if lane_break is None:
@@ -971,6 +980,8 @@ def _validate_existing_breaks(
     window = end_time - start_time
     for lane in session.lanes:
         for lane_break in lane.breaks:
+            if lane_break.break_type != BreakType.SCHEDULED.value:
+                continue
             if lane_break.after_slot_number is not None:
                 if lane_break.duration_mins is None:
                     raise AppError(

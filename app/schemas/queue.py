@@ -1,9 +1,45 @@
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.models.queue import QueueEventType
-from app.models.session import SessionStatus, SlotStatus
+from app.models.session import (
+    BreakType,
+    LiveBreakStatus,
+    SessionStatus,
+    SlotStatus,
+)
+
+
+class LiveBreakCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    duration_mins: int = Field(ge=1)
+    note: str | None = Field(default=None, max_length=500)
+
+    @field_validator("note", mode="before")
+    @classmethod
+    def _strip_note(cls, value: object) -> object:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
+
+
+class LiveBreakRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    lane_id: int
+    break_type: BreakType
+    status: LiveBreakStatus
+    duration_mins: int
+    actor_id: int
+    note: str | None = None
+    starts_at: datetime | None
+    ends_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
 
 
 class QueueEventRead(BaseModel):
@@ -49,6 +85,8 @@ class LaneQueueRead(BaseModel):
     now: datetime
     on_break: bool = False
     break_ends_at: datetime | None = None
+    break_status: LiveBreakStatus | None = None
+    pending_break_ends_at: datetime | None = None
     in_progress_slot_id: int | None = None
     current_projected_end: datetime | None = None
     next_unresolved_slot_id: int | None = None
@@ -80,6 +118,8 @@ class StudentLiveViewRead(BaseModel):
     current_projected_end: datetime | None
     on_break: bool = False
     break_ends_at: datetime | None = None
+    break_status: LiveBreakStatus | None = None
+    pending_break_ends_at: datetime | None = None
     slot: StudentLiveSlotRead
 
 

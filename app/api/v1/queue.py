@@ -8,6 +8,8 @@ from app.models.user import Role, User
 from app.schemas.evaluation import CompleteVivaRequest
 from app.schemas.queue import (
     LaneQueueRead,
+    LiveBreakCreate,
+    LiveBreakRead,
     QueueEventRead,
     QueueOverrideRequest,
     StaffQueueSlotRead,
@@ -155,6 +157,8 @@ def read_lane_queue(
         now=snapshot.now,
         on_break=snapshot.on_break,
         break_ends_at=snapshot.break_ends_at,
+        break_status=snapshot.break_status,
+        pending_break_ends_at=snapshot.pending_break_ends_at,
         in_progress_slot_id=snapshot.projection.in_progress_slot_id,
         current_projected_end=snapshot.projection.in_progress_projected_end,
         next_unresolved_slot_id=snapshot.projection.next_unresolved_slot_id,
@@ -187,8 +191,81 @@ def read_student_live_view(
         current_projected_end=snapshot.current_projected_end,
         on_break=snapshot.on_break,
         break_ends_at=snapshot.break_ends_at,
+        break_status=snapshot.break_status,
+        pending_break_ends_at=snapshot.pending_break_ends_at,
         slot=StudentLiveSlotRead.model_validate(snapshot.slot),
     )
+
+
+@router.post(
+    "/{session_id}/lanes/{lane_id}/live-breaks",
+    response_model=LiveBreakRead,
+    status_code=201,
+)
+def create_live_break(
+    session_id: int,
+    lane_id: int,
+    payload: LiveBreakCreate,
+    db: DbSession,
+    now: Now,
+    current_user: StaffUser,
+) -> LiveBreakRead:
+    lane_break = queue_service.post_live_break(
+        db,
+        session_id=session_id,
+        lane_id=lane_id,
+        actor=current_user,
+        now=now,
+        duration_mins=payload.duration_mins,
+        note=payload.note,
+    )
+    return LiveBreakRead.model_validate(lane_break)
+
+
+@router.post(
+    "/{session_id}/lanes/{lane_id}/live-breaks/{break_id}/end",
+    response_model=LiveBreakRead,
+)
+def end_live_break(
+    session_id: int,
+    lane_id: int,
+    break_id: int,
+    db: DbSession,
+    now: Now,
+    current_user: StaffUser,
+) -> LiveBreakRead:
+    lane_break = queue_service.end_live_break(
+        db,
+        session_id=session_id,
+        lane_id=lane_id,
+        break_id=break_id,
+        actor=current_user,
+        now=now,
+    )
+    return LiveBreakRead.model_validate(lane_break)
+
+
+@router.post(
+    "/{session_id}/lanes/{lane_id}/live-breaks/{break_id}/cancel",
+    response_model=LiveBreakRead,
+)
+def cancel_live_break(
+    session_id: int,
+    lane_id: int,
+    break_id: int,
+    db: DbSession,
+    now: Now,
+    current_user: StaffUser,
+) -> LiveBreakRead:
+    lane_break = queue_service.cancel_live_break(
+        db,
+        session_id=session_id,
+        lane_id=lane_id,
+        break_id=break_id,
+        actor=current_user,
+        now=now,
+    )
+    return LiveBreakRead.model_validate(lane_break)
 
 
 @router.get(

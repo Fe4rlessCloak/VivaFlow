@@ -325,7 +325,7 @@ class LaneRead(BaseModel):
     session_id: int
     ta_id: int
     lane_order: int
-    breaks: list[LaneBreakRead]
+    breaks: list[LaneBreakRead] = Field(validation_alias="scheduled_breaks")
     created_at: datetime
     updated_at: datetime
 
