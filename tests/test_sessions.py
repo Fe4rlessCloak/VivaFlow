@@ -454,3 +454,129 @@ def test_rubric_criterion_display_order_conflict_and_ownership(
         json={"title": "Hijack"},
     )
     assert_error_envelope(forbidden_update, 404, "session_not_found")
+
+
+def _provision_ta(clock, suffix: str) -> int:
+    return provision_user(
+        now=clock.now(),
+        role=Role.TA,
+        full_name=f"TA {suffix}",
+        registration_number=f"STAFF-TA-T3-{suffix.upper()}",
+        email=f"ta.{suffix}.t3@vivaflow.dev",
+        password="ta-password-123",
+    )
+
+
+def test_assigning_tas_creates_lanes_and_allows_reassignment_and_removal_in_draft(
+    client, clock, instructor_headers
+) -> None:
+    session = _create_session(client, instructor_headers)
+    session_id = session["id"]
+    ta_one = _provision_ta(clock, "one")
+    ta_two = _provision_ta(clock, "two")
+    ta_three = _provision_ta(clock, "three")
+
+    lane_one = client.post(
+        f"/api/v1/sessions/{session_id}/lanes",
+        headers=instructor_headers,
+        json={"ta_id": ta_one},
+    )
+    assert lane_one.status_code == 201, lane_one.text
+    assert lane_one.json()["ta_id"] == ta_one
+    assert lane_one.json()["lane_order"] == 1
+    assert lane_one.json()["breaks"] == []
+
+    lane_two = client.post(
+        f"/api/v1/sessions/{session_id}/lanes",
+        headers=instructor_headers,
+        json={"ta_id": ta_two},
+    )
+    assert lane_two.status_code == 201, lane_two.text
+    assert lane_two.json()["lane_order"] == 2
+
+    duplicate = client.post(
+        f"/api/v1/sessions/{session_id}/lanes",
+        headers=instructor_headers,
+        json={"ta_id": ta_one},
+    )
+    assert_error_envelope(duplicate, 409, "ta_already_assigned")
+
+    lanes = client.get(
+        f"/api/v1/sessions/{session_id}/lanes", headers=instructor_headers
+    )
+    assert lanes.status_code == 200
+    assert [(lane["ta_id"], lane["lane_order"]) for lane in lanes.json()] == [
+        (ta_one, 1),
+        (ta_two, 2),
+    ]
+
+    reassign_conflict = client.patch(
+        f"/api/v1/sessions/{session_id}/lanes/{lane_one.json()['id']}",
+        headers=instructor_headers,
+        json={"ta_id": ta_two},
+    )
+    assert_error_envelope(reassign_conflict, 409, "ta_already_assigned")
+
+    reassigned = client.patch(
+        f"/api/v1/sessions/{session_id}/lanes/{lane_one.json()['id']}",
+        headers=instructor_headers,
+        json={"ta_id": ta_three},
+    )
+    assert reassigned.status_code == 200, reassigned.text
+    assert reassigned.json()["ta_id"] == ta_three
+    assert reassigned.json()["lane_order"] == 1
+
+    removed = client.delete(
+        f"/api/v1/sessions/{session_id}/lanes/{lane_two.json()['id']}",
+        headers=instructor_headers,
+    )
+    assert removed.status_code == 204
+    detail = client.get(f"/api/v1/sessions/{session_id}", headers=instructor_headers)
+    assert [
+        (lane["ta_id"], lane["lane_order"]) for lane in detail.json()["lanes"]
+    ] == [(ta_three, 1)]
+
+    missing_lane = client.patch(
+        f"/api/v1/sessions/{session_id}/lanes/9999",
+        headers=instructor_headers,
+        json={"ta_id": ta_one},
+    )
+    assert_error_envelope(missing_lane, 404, "lane_not_found")
+
+
+def test_lane_creation_rejects_non_ta_and_unowned_session(
+    client, clock, instructor_headers
+) -> None:
+    session = _create_session(client, instructor_headers)
+    session_id = session["id"]
+    student = provision_user(
+        now=clock.now(),
+        role=Role.STUDENT,
+        full_name="Ayesha Khan",
+        registration_number="FA23-BCS-T3",
+        email="ayesha.t3@vivaflow.dev",
+        password="student-pass-123",
+    )
+    ta = _provision_ta(clock, "valid")
+
+    student_assign = client.post(
+        f"/api/v1/sessions/{session_id}/lanes",
+        headers=instructor_headers,
+        json={"ta_id": student},
+    )
+    assert_error_envelope(student_assign, 422, "invalid_ta")
+
+    missing_user = client.post(
+        f"/api/v1/sessions/{session_id}/lanes",
+        headers=instructor_headers,
+        json={"ta_id": 99999},
+    )
+    assert_error_envelope(missing_user, 422, "invalid_ta")
+
+    other_headers = _login_second_instructor(client, clock)
+    unowned = client.post(
+        f"/api/v1/sessions/{session_id}/lanes",
+        headers=other_headers,
+        json={"ta_id": ta},
+    )
+    assert_error_envelope(unowned, 404, "session_not_found")
