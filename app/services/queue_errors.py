@@ -45,3 +45,11 @@ def slot_not_in_progress() -> AppError:
         "slot_not_in_progress",
         "Slot is not in progress.",
     )
+
+
+def slot_not_markable_no_show() -> AppError:
+    return AppError(
+        409,
+        "slot_not_markable_no_show",
+        "Only a waiting or checked-in Slot can be marked No-show.",
+    )

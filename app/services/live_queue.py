@@ -40,6 +40,7 @@ from app.services.no_show_sweep import (
 from app.services.queue_errors import (
     slot_not_checked_in,
     slot_not_in_progress,
+    slot_not_markable_no_show,
     slot_not_next,
     slot_not_waiting,
     slot_in_progress,
@@ -104,6 +105,7 @@ __all__ = [
     "session_not_found",
     "slot_not_checked_in",
     "slot_not_in_progress",
+    "slot_not_markable_no_show",
     "slot_not_next",
     "slot_not_booked",
     "slot_not_waiting",

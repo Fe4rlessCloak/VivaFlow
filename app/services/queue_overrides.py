@@ -29,6 +29,7 @@ from app.services.no_show_sweep import (
     sweep_lane_no_shows,
 )
 from app.services.queue_engine import ProjectionSlot, project_lane
+from app.services.queue_errors import slot_not_markable_no_show
 from app.services.queue_events import record_queue_event
 from app.services.queue_projection import lock_lane_slots, recalculate_lane
 
@@ -68,12 +69,11 @@ def manual_mark_no_show(
     session, lane, slots, target = _resolve_override_context(
         db, session_id=session_id, slot_id=slot_id, actor=actor, now=now
     )
-    if target.status != SlotStatus.WAITING.value:
-        raise AppError(
-            409,
-            "slot_not_waiting",
-            "Only a waiting Slot can be marked No-show.",
-        )
+    if target.status not in (
+        SlotStatus.WAITING.value,
+        SlotStatus.CHECKED_IN.value,
+    ):
+        raise slot_not_markable_no_show()
     target.status = SlotStatus.NO_SHOW.value
     target.updated_at = now
     record_queue_event(
@@ -139,7 +139,7 @@ def manual_requeue_slot(
         session_id=session.id,
         lane_id=lane.id,
         slot_id=target.id,
-        event_type=QueueEventType.MANUAL_OVERRIDE,
+        event_type=QueueEventType.REQUEUE,
         actor_id=actor.id,
         now=now,
         delta_minutes=plan.delta_minutes,
@@ -212,6 +212,7 @@ def manual_reinstate_slot(
         )
     target.status = SlotStatus.WAITING.value
     target.booked_floor_start = new_floor
+    target.check_in_time = None
     target.updated_at = now
     record_queue_event(
         db,
