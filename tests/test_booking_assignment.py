@@ -1,11 +1,8 @@
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
 
-import pytest
 from fastapi.testclient import TestClient
 
-from app.db.session import engine
 from app.models.user import Role
 from tests.helpers import (
     assert_error_envelope,
@@ -572,3 +569,283 @@ def test_concurrent_same_student_bookings_of_two_slots_are_rejected_by_unique_ru
         and slot["status"] == "open"
     ]
     assert len(remaining_open) == 1
+
+
+def test_owner_instructor_assigns_and_atomically_reassigns_student_to_free_slot(
+    client, clock
+) -> None:
+    instructor_headers = _setup_instructor(client, clock)
+    session = _create_open_session(client, clock, instructor_headers)
+    student, student_headers = _register_and_login_student(client, "assign")
+    slot_ids = _free_slot_ids(client, student_headers, session["id"])
+    first_slot_id, second_slot_id = slot_ids[0], slot_ids[1]
+    assignment_url = (
+        f"/api/v1/sessions/{session['id']}/slots/{first_slot_id}/assignment"
+    )
+
+    assigned = client.put(
+        assignment_url,
+        headers=instructor_headers,
+        json={"student_id": student["id"]},
+    )
+    assert assigned.status_code == 200, assigned.text
+    assert assigned.json()["id"] == first_slot_id
+    assert assigned.json()["student_id"] == student["id"]
+    assert assigned.json()["status"] == "waiting"
+    assert assigned.json()["requeue_count"] == 0
+    assert (
+        assigned.json()["estimated_start"]
+        == assigned.json()["scheduled_start"]
+    )
+
+    browse = client.get(
+        f"/api/v1/sessions/{session['id']}", headers=student_headers
+    )
+    assert browse.status_code == 200
+    browse_ids = [slot["id"] for slot in browse.json()["slots"]]
+    assert first_slot_id not in browse_ids
+    assert second_slot_id in browse_ids
+
+    reassigned = client.put(
+        f"/api/v1/sessions/{session['id']}/slots/{second_slot_id}/assignment",
+        headers=instructor_headers,
+        json={"student_id": student["id"]},
+    )
+    assert reassigned.status_code == 200, reassigned.text
+    assert reassigned.json()["id"] == second_slot_id
+    assert reassigned.json()["student_id"] == student["id"]
+    assert reassigned.json()["status"] == "waiting"
+
+    owner_view = client.get(
+        f"/api/v1/sessions/{session['id']}", headers=instructor_headers
+    )
+    assert owner_view.status_code == 200
+    slots_by_id = {slot["id"]: slot for slot in owner_view.json()["slots"]}
+    assert slots_by_id[first_slot_id]["status"] == "open"
+    assert slots_by_id[first_slot_id]["student_id"] is None
+    assert slots_by_id[second_slot_id]["status"] == "waiting"
+    assert slots_by_id[second_slot_id]["student_id"] == student["id"]
+
+    browse_after_move = client.get(
+        f"/api/v1/sessions/{session['id']}", headers=student_headers
+    )
+    assert browse_after_move.status_code == 200
+    moved_ids = [slot["id"] for slot in browse_after_move.json()["slots"]]
+    assert first_slot_id in moved_ids
+    assert second_slot_id not in moved_ids
+
+
+def test_manual_assignment_respects_free_slot_and_student_rules(
+    client, clock
+) -> None:
+    instructor_headers = _setup_instructor(client, clock)
+    session = _create_open_session(client, clock, instructor_headers)
+    student_a, _ = _register_and_login_student(client, "assigna")
+    student_b, _ = _register_and_login_student(client, "assignb")
+    ta_id = session["ta_ids"][0]
+    all_slots = client.get(
+        f"/api/v1/sessions/{session['id']}", headers=instructor_headers
+    ).json()["slots"]
+    slot_ids = [slot["id"] for slot in all_slots]
+    first_slot_id, second_slot_id = slot_ids[0], slot_ids[1]
+    assign_first_url = (
+        f"/api/v1/sessions/{session['id']}/slots/{first_slot_id}/assignment"
+    )
+
+    assigned = client.put(
+        assign_first_url,
+        headers=instructor_headers,
+        json={"student_id": student_a["id"]},
+    )
+    assert assigned.status_code == 200, assigned.text
+
+    occupied = client.put(
+        assign_first_url,
+        headers=instructor_headers,
+        json={"student_id": student_b["id"]},
+    )
+    assert_error_envelope(occupied, 409, "slot_not_available")
+
+    missing_student = client.put(
+        f"/api/v1/sessions/{session['id']}/slots/{second_slot_id}/assignment",
+        headers=instructor_headers,
+        json={"student_id": 999999},
+    )
+    assert_error_envelope(missing_student, 404, "student_not_found")
+
+    non_student = client.put(
+        f"/api/v1/sessions/{session['id']}/slots/{second_slot_id}/assignment",
+        headers=instructor_headers,
+        json={"student_id": ta_id},
+    )
+    assert_error_envelope(non_student, 422, "invalid_student")
+
+    missing_slot = client.put(
+        f"/api/v1/sessions/{session['id']}/slots/999999/assignment",
+        headers=instructor_headers,
+        json={"student_id": student_b["id"]},
+    )
+    assert_error_envelope(missing_slot, 404, "slot_not_found")
+
+    missing_session = client.put(
+        f"/api/v1/sessions/999999/slots/{second_slot_id}/assignment",
+        headers=instructor_headers,
+        json={"student_id": student_b["id"]},
+    )
+    assert_error_envelope(missing_session, 404, "session_not_found")
+
+    owner_view = client.get(
+        f"/api/v1/sessions/{session['id']}", headers=instructor_headers
+    )
+    slots_by_id = {slot["id"]: slot for slot in owner_view.json()["slots"]}
+    assert slots_by_id[first_slot_id]["status"] == "waiting"
+    assert slots_by_id[first_slot_id]["student_id"] == student_a["id"]
+    assert slots_by_id[second_slot_id]["status"] == "open"
+    assert slots_by_id[second_slot_id]["student_id"] is None
+
+    assign_second_url = (
+        f"/api/v1/sessions/{session['id']}/slots/{second_slot_id}/assignment"
+    )
+    assigned_b = client.put(
+        assign_second_url,
+        headers=instructor_headers,
+        json={"student_id": student_b["id"]},
+    )
+    assert assigned_b.status_code == 200, assigned_b.text
+    blocked_reassign = client.put(
+        assign_second_url,
+        headers=instructor_headers,
+        json={"student_id": student_a["id"]},
+    )
+    assert_error_envelope(blocked_reassign, 409, "slot_not_available")
+    unchanged = client.get(
+        f"/api/v1/sessions/{session['id']}", headers=instructor_headers
+    )
+    unchanged_by_id = {
+        slot["id"]: slot for slot in unchanged.json()["slots"]
+    }
+    assert unchanged_by_id[first_slot_id]["student_id"] == student_a["id"]
+    assert unchanged_by_id[first_slot_id]["status"] == "waiting"
+    assert unchanged_by_id[second_slot_id]["student_id"] == student_b["id"]
+    assert unchanged_by_id[second_slot_id]["status"] == "waiting"
+
+
+def test_concurrent_manual_assignment_and_student_booking_have_exactly_one_winner(
+    client, app, clock
+) -> None:
+    instructor_headers = _setup_instructor(client, clock)
+    session = _create_open_session(
+        client,
+        clock,
+        instructor_headers,
+        start_time="2026-01-20T09:00:00Z",
+        end_time="2026-01-20T09:15:00Z",
+        slot_duration_mins=15,
+    )
+    all_slots = client.get(
+        f"/api/v1/sessions/{session['id']}", headers=instructor_headers
+    ).json()["slots"]
+    assert len(all_slots) == 1
+    slot_id = all_slots[0]["id"]
+    assigned_student, _ = _register_and_login_student(client, "assignracea")
+    booking_student, booking_headers = _register_and_login_student(
+        client, "assignraceb"
+    )
+
+    barrier = threading.Barrier(2)
+
+    def instructor_assign():
+        with TestClient(app) as parallel_client:
+            barrier.wait(timeout=10)
+            return parallel_client.put(
+                f"/api/v1/sessions/{session['id']}/slots/{slot_id}/assignment",
+                headers=instructor_headers,
+                json={"student_id": assigned_student["id"]},
+            )
+
+    def student_book():
+        with TestClient(app) as parallel_client:
+            barrier.wait(timeout=10)
+            return parallel_client.post(
+                f"/api/v1/sessions/{session['id']}/slots/{slot_id}/book",
+                headers=booking_headers,
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assign_future = pool.submit(instructor_assign)
+        book_future = pool.submit(student_book)
+        responses = [assign_future.result(), book_future.result()]
+
+    statuses = sorted(response.status_code for response in responses)
+    assert statuses == [200, 409]
+    conflict = next(
+        response for response in responses if response.status_code == 409
+    )
+    assert_error_envelope(conflict, 409, "slot_not_available")
+
+    owner_view = client.get(
+        f"/api/v1/sessions/{session['id']}", headers=instructor_headers
+    )
+    slots = owner_view.json()["slots"]
+    assert len(slots) == 1
+    assert slots[0]["status"] == "waiting"
+    assert slots[0]["student_id"] in {
+        assigned_student["id"],
+        booking_student["id"],
+    }
+
+
+def test_manual_assignment_is_owner_only_and_open_only(
+    client, clock
+) -> None:
+    instructor_headers = _setup_instructor(client, clock)
+    session = _create_open_session(client, clock, instructor_headers)
+    other_instructor = _second_instructor_headers(client, clock)
+    ta_headers = _ta_headers(client, "one")
+    student, student_headers = _register_and_login_student(client, "assignperm")
+    slot_ids = _free_slot_ids(client, student_headers, session["id"])
+    first_slot_id = slot_ids[0]
+    assignment_url = (
+        f"/api/v1/sessions/{session['id']}/slots/{first_slot_id}/assignment"
+    )
+    payload = {"student_id": student["id"]}
+
+    unauth = client.put(assignment_url, json=payload)
+    assert_error_envelope(unauth, 401, "not_authenticated")
+    ta_attempt = client.put(
+        assignment_url, headers=ta_headers, json=payload
+    )
+    assert_error_envelope(ta_attempt, 403, "forbidden")
+    student_attempt = client.put(
+        assignment_url, headers=student_headers, json=payload
+    )
+    assert_error_envelope(student_attempt, 403, "forbidden")
+    other_instructor = client.put(
+        assignment_url, headers=other_instructor, json=payload
+    )
+    assert_error_envelope(other_instructor, 404, "session_not_found")
+
+    assert client.post(
+        f"/api/v1/sessions/{session['id']}/start",
+        headers=instructor_headers,
+    ).status_code == 200
+    active_attempt = client.put(
+        assignment_url, headers=instructor_headers, json=payload
+    )
+    assert_error_envelope(active_attempt, 409, "session_not_open")
+
+    assert client.post(
+        f"/api/v1/sessions/{session['id']}/complete",
+        headers=instructor_headers,
+    ).status_code == 200
+    completed_attempt = client.put(
+        assignment_url, headers=instructor_headers, json=payload
+    )
+    assert_error_envelope(completed_attempt, 409, "session_not_open")
+
+    owner_view = client.get(
+        f"/api/v1/sessions/{session['id']}", headers=instructor_headers
+    )
+    slots_by_id = {slot["id"]: slot for slot in owner_view.json()["slots"]}
+    assert slots_by_id[first_slot_id]["status"] == "open"
+    assert slots_by_id[first_slot_id]["student_id"] is None
