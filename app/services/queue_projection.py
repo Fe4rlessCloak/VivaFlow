@@ -93,7 +93,7 @@ def recalculate_lane(
     slots: list[Slot],
     now: datetime,
 ) -> LaneProjection:
-    expire_finished_live_breaks(lane, now)
+    expire_finished_live_breaks(db, session=session, lane=lane, now=now)
     active_break_end = get_active_live_break_end(lane, now)
     _, pending_break_end = pending_live_break_end(
         lane,

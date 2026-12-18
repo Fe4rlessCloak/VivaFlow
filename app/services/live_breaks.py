@@ -85,8 +85,19 @@ def _pending_live_break(lane: Lane) -> LaneBreak | None:
     )
 
 
-def expire_finished_live_breaks(lane: Lane, now: datetime) -> None:
-    """Lazily close active live Breaks whose planned end has passed."""
+def expire_finished_live_breaks(
+    db: Session,
+    *,
+    session: EvaluationSession,
+    lane: Lane,
+    now: datetime,
+) -> None:
+    """Lazily close active live Breaks whose planned end has passed.
+
+    A naturally expired Break records exactly one system ``live_break_end``
+    Queue Event timestamped at the Break's planned end, so repeated lazy reads
+    never duplicate the event.
+    """
     for lane_break in _live_breaks(lane):
         if (
             lane_break.status == LiveBreakStatus.ACTIVE.value
@@ -95,6 +106,17 @@ def expire_finished_live_breaks(lane: Lane, now: datetime) -> None:
         ):
             lane_break.status = LiveBreakStatus.ENDED.value
             lane_break.updated_at = now
+            record_queue_event(
+                db,
+                session_id=session.id,
+                lane_id=lane.id,
+                slot_id=None,
+                event_type=QueueEventType.LIVE_BREAK_END,
+                actor_id=None,
+                now=lane_break.ends_at,
+                delta_minutes=lane_break.duration_mins,
+                reason=lane_break.note,
+            )
 
 
 def get_active_live_break_end(lane: Lane, now: datetime) -> datetime | None:
@@ -221,7 +243,7 @@ def post_live_break(
 
     lock_lane(db, lane.id)
     refresh_lane_breaks(db, lane)
-    expire_finished_live_breaks(lane, now)
+    expire_finished_live_breaks(db, session=session, lane=lane, now=now)
     db.flush()
     existing = next(
         (

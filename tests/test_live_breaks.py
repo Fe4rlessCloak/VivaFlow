@@ -497,7 +497,60 @@ def test_live_break_keeps_waiting_booked_floor_when_it_ends_before_booking(
     events = _events(client, env)
     assert [
         event["event_type"] for event in events
-    ] == ["live_break_start"]
+    ] == ["live_break_start", "live_break_end"]
+    assert events[1]["actor_id"] is None
+    assert events[1]["created_at"] == _iso(_at(7))
+
+
+def test_natural_live_break_expiry_records_one_system_event_across_repeated_reads(
+    client, clock
+) -> None:
+    env = _bootstrap_lane(client, clock)
+    _activate(client, env["session_id"], env["instructor_headers"], clock)
+    clock.current = _at(2)
+    posted = _post_live_break(
+        client,
+        env["session_id"],
+        env["lane_id"],
+        env["ta_headers"],
+        {"duration_mins": 5, "note": "Short break"},
+    )
+    assert posted.status_code == 201, posted.text
+    assert posted.json()["ends_at"] == _iso(_at(7))
+
+    # The lazy read discovers the expiry well after the Break ended; the
+    # event timestamp still reflects the Break end, not the read time.
+    clock.current = _at(20)
+    first_read = _lane_queue(client, env)
+    assert first_read["on_break"] is False
+    assert first_read["break_status"] is None
+    second_read = _lane_queue(client, env)
+    assert second_read["on_break"] is False
+    clock.current = _at(25)
+    _lane_queue(client, env)
+
+    events = _events(client, env)
+    assert [
+        (
+            event["event_type"],
+            event["actor_id"],
+            event["created_at"],
+            event["delta_minutes"],
+            event["reason"],
+            event["slot_id"],
+        )
+        for event in events
+    ] == [
+        (
+            "live_break_start",
+            env["ta_id"],
+            _iso(_at(2)),
+            5,
+            "Short break",
+            None,
+        ),
+        ("live_break_end", None, _iso(_at(7)), 5, "Short break", None),
+    ]
 
 
 def test_early_end_of_active_live_break_pulls_etas_back_and_records_event(
