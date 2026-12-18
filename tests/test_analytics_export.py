@@ -1195,3 +1195,87 @@ def test_csv_grade_export_headers_rows_escaping_and_no_show_blanks(
             "submission_time": "2026-01-20T09:20:00Z",
         },
     ]
+
+
+def test_analytics_consistency_and_export_authorization_and_lifecycle_gating(
+    client, clock
+) -> None:
+    env = _bootstrap(client, clock, publish=False)
+    session_id = env["session_id"]
+    lane = env["lanes"][0]
+    _, other_instructor_headers = _provision_instructor(
+        client,
+        clock,
+        suffix="other",
+        full_name="Dr Other",
+        password="other-instructor-pass",
+    )
+    _, student_headers = _register_student(client, "auth")
+    _, unassigned_ta_headers = _provision_ta(client, clock, "extra")
+
+    endpoints = [
+        (
+            f"/api/v1/sessions/{session_id}/analytics",
+            "analytics_not_available",
+        ),
+        (
+            f"/api/v1/sessions/{session_id}/analytics/ta-consistency",
+            "analytics_not_available",
+        ),
+        (
+            f"/api/v1/sessions/{session_id}/grades/export",
+            "export_not_available",
+        ),
+    ]
+
+    for path, gate_code in endpoints:
+        assert_error_envelope(client.get(path), 401, "not_authenticated")
+        for headers in (
+            student_headers,
+            lane["ta_headers"],
+            unassigned_ta_headers,
+        ):
+            assert_error_envelope(
+                client.get(path, headers=headers), 403, "forbidden"
+            )
+        assert_error_envelope(
+            client.get(path, headers=other_instructor_headers),
+            404,
+            "session_not_found",
+        )
+        error = assert_error_envelope(
+            client.get(path, headers=env["instructor_headers"]),
+            409,
+            gate_code,
+        )
+        assert error["details"] == {"session_status": "draft"}
+
+    publish = client.post(
+        f"/api/v1/sessions/{session_id}/publish",
+        headers=env["instructor_headers"],
+    )
+    assert publish.status_code == 200, publish.text
+
+    for path, gate_code in endpoints:
+        error = assert_error_envelope(
+            client.get(path, headers=env["instructor_headers"]),
+            409,
+            gate_code,
+        )
+        assert error["details"] == {"session_status": "open"}
+
+    clock.current = _at(0)
+    start = client.post(
+        f"/api/v1/sessions/{session_id}/start",
+        headers=env["instructor_headers"],
+    )
+    assert start.status_code == 200, start.text
+
+    for path, _ in endpoints:
+        response = client.get(path, headers=env["instructor_headers"])
+        assert response.status_code == 200, response.text
+    export = client.get(
+        f"/api/v1/sessions/{session_id}/grades/export",
+        headers=env["instructor_headers"],
+    )
+    assert export.text == ",".join(GRADE_EXPORT_HEADER) + "\n"
