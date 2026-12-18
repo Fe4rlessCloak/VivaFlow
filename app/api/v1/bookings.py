@@ -2,16 +2,22 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends
 
-from app.api.deps import DbSession, Now, require_roles
+from app.api.deps import DbSession, Now, Rng, require_roles
 from app.models.user import Role, User
-from app.schemas.booking import ManualAssignmentRequest
+from app.schemas.booking import (
+    AutoAssignRequest,
+    AutoAssignResponse,
+    ManualAssignmentRequest,
+)
 from app.schemas.session import SlotRead
+from app.services import auto_assign as auto_assign_service
 from app.services import bookings as booking_service
 
 router = APIRouter(prefix="/sessions", tags=["bookings"])
 
 StudentUser = Annotated[User, Depends(require_roles(Role.STUDENT))]
 InstructorUser = Annotated[User, Depends(require_roles(Role.INSTRUCTOR))]
+StaffUser = Annotated[User, Depends(require_roles(Role.INSTRUCTOR, Role.TA))]
 
 
 @router.post("/{session_id}/slots/{slot_id}/book", response_model=SlotRead)
@@ -70,3 +76,22 @@ def assign_slot(
         now=now,
     )
     return SlotRead.model_validate(slot)
+
+
+@router.post("/{session_id}/auto-assign", response_model=AutoAssignResponse)
+def auto_assign(
+    session_id: int,
+    payload: AutoAssignRequest,
+    db: DbSession,
+    now: Now,
+    rng: Rng,
+    current_user: StaffUser,
+) -> AutoAssignResponse:
+    return auto_assign_service.auto_assign(
+        db,
+        session_id=session_id,
+        actor=current_user,
+        entries=payload.entries,
+        rng=rng,
+        now=now,
+    )
