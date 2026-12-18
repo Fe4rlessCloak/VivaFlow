@@ -331,3 +331,110 @@ def test_post_live_break_on_idle_lane_starts_now_blocks_start_and_pushes_etas(
             "created_at": _iso(_at(2)),
         }
     ]
+
+
+def test_live_break_posted_during_viva_is_pending_then_starts_at_actual_end(
+    client, clock
+) -> None:
+    env = _bootstrap_lane(client, clock)
+    _, student_a_headers = _register_student(client, "pending-a")
+    _, student_b_headers = _register_student(client, "pending-b")
+    _, student_c_headers = _register_student(client, "pending-c")
+    slot_ids = [slot["id"] for slot in env["slots"]]
+    for slot_id, headers in (
+        (slot_ids[0], student_a_headers),
+        (slot_ids[1], student_b_headers),
+        (slot_ids[2], student_c_headers),
+    ):
+        _book(client, env["session_id"], slot_id, headers)
+    _activate(client, env["session_id"], env["instructor_headers"], clock)
+
+    clock.current = _at(0)
+    assert (
+        _check_in(
+            client, env["session_id"], slot_ids[0], student_a_headers
+        ).status_code
+        == 200
+    )
+    clock.current = _at(2)
+    started = _start(
+        client, env["session_id"], slot_ids[0], env["ta_headers"]
+    )
+    assert started.status_code == 200, started.text
+
+    clock.current = _at(5)
+    response = _post_live_break(
+        client,
+        env["session_id"],
+        env["lane_id"],
+        env["ta_headers"],
+        {"duration_mins": 10, "note": "After viva"},
+    )
+    assert response.status_code == 201, response.text
+    break_body = response.json()
+    assert break_body["status"] == "pending"
+    assert break_body["starts_at"] is None
+    assert break_body["ends_at"] is None
+    assert break_body["duration_mins"] == 10
+    assert break_body["actor_id"] == env["ta_id"]
+    assert break_body["note"] == "After viva"
+
+    pending_queue = _lane_queue(client, env)
+    assert pending_queue["in_progress_slot_id"] == slot_ids[0]
+    assert pending_queue["current_projected_end"] == _iso(_at(17))
+    assert pending_queue["on_break"] is False
+    assert pending_queue["break_ends_at"] is None
+    assert pending_queue["break_status"] == "pending"
+    assert pending_queue["pending_break_ends_at"] == _iso(_at(27))
+    assert pending_queue["slots"][1]["estimated_start"] == _iso(_at(27))
+    assert pending_queue["slots"][2]["estimated_start"] == _iso(_at(42))
+
+    pending_live = _live(client, env["session_id"], student_b_headers)
+    assert pending_live["position"] == 2
+    assert pending_live["viva_in_progress"] is True
+    assert pending_live["on_break"] is False
+    assert pending_live["break_status"] == "pending"
+    assert pending_live["pending_break_ends_at"] == _iso(_at(27))
+    assert pending_live["estimated_start"] == _iso(_at(27))
+
+    events_after_post = _events(client, env)
+    assert [
+        event["event_type"] for event in events_after_post
+    ] == ["check_in", "start"]
+
+    clock.current = _at(20)
+    completed = _complete(
+        client, env["session_id"], slot_ids[0], env["ta_headers"]
+    )
+    assert completed.status_code == 200, completed.text
+
+    active_queue = _lane_queue(client, env)
+    assert active_queue["in_progress_slot_id"] is None
+    assert active_queue["on_break"] is True
+    assert active_queue["break_ends_at"] == _iso(_at(30))
+    assert active_queue["break_status"] == "active"
+    assert active_queue["pending_break_ends_at"] is None
+    assert active_queue["slots"][1]["estimated_start"] == _iso(_at(30))
+    assert active_queue["slots"][2]["estimated_start"] == _iso(_at(45))
+
+    active_live = _live(client, env["session_id"], student_b_headers)
+    assert active_live["on_break"] is True
+    assert active_live["break_ends_at"] == _iso(_at(30))
+    assert active_live["break_status"] == "active"
+    assert active_live["estimated_start"] == _iso(_at(30))
+    assert active_live["viva_in_progress"] is False
+
+    events = _events(client, env)
+    assert [
+        (event["event_type"], event["actor_id"], event["created_at"])
+        for event in events
+    ] == [
+        ("check_in", events[0]["actor_id"], _iso(_at(0))),
+        ("start", env["ta_id"], _iso(_at(2))),
+        ("complete", env["ta_id"], _iso(_at(20))),
+        ("live_break_start", env["ta_id"], _iso(_at(20))),
+    ]
+    start_event = events[-1]
+    assert start_event["slot_id"] is None
+    assert start_event["delta_minutes"] == 10
+    assert start_event["reason"] == "After viva"

@@ -637,6 +637,7 @@ def start_slot(
     if session.status != SessionStatus.ACTIVE.value:
         raise session_not_active()
 
+    lock_lane(db, lane.id)
     slots = lock_lane_slots(db, lane.id)
     target = next((item for item in slots if item.id == slot.id), None)
     if target is None:
@@ -707,6 +708,7 @@ def complete_slot(
     if session.status != SessionStatus.ACTIVE.value:
         raise session_not_active()
 
+    lock_lane(db, lane.id)
     slots = lock_lane_slots(db, lane.id)
     target = next((item for item in slots if item.id == slot.id), None)
     if target is None:
@@ -726,6 +728,33 @@ def complete_slot(
         actor_id=actor.id,
         now=now,
     )
+    pending_break = db.scalar(
+        select(LaneBreak)
+        .where(
+            LaneBreak.lane_id == lane.id,
+            LaneBreak.break_type == BreakType.LIVE.value,
+            LaneBreak.status == LiveBreakStatus.PENDING.value,
+        )
+        .with_for_update()
+    )
+    if pending_break is not None:
+        duration = timedelta(minutes=pending_break.duration_mins or 0)
+        pending_break.status = LiveBreakStatus.ACTIVE.value
+        pending_break.starts_at = now
+        pending_break.ends_at = now + duration
+        pending_break.updated_at = now
+        record_queue_event(
+            db,
+            session_id=session.id,
+            lane_id=lane.id,
+            slot_id=None,
+            event_type=QueueEventType.LIVE_BREAK_START,
+            actor_id=pending_break.actor_id,
+            now=now,
+            delta_minutes=pending_break.duration_mins,
+            reason=pending_break.note,
+        )
+        refresh_lane_breaks(db, lane)
     # Ticket #10 finalizes the Slot's Evaluation in this same transaction.
     recalculate_lane(
         db, session=session, lane=lane, slots=slots, now=now
