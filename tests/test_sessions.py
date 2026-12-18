@@ -1,5 +1,3 @@
-from datetime import timezone
-
 import pytest
 
 from app.db.session import SessionLocal
@@ -859,3 +857,59 @@ def test_session_create_cannot_set_lifecycle_status(client, instructor_headers) 
         json=session_payload(status="open"),
     )
     assert_error_envelope(response, 422, "validation_error")
+
+
+def test_deleting_lane_and_draft_session_cascades_configuration(
+    client, clock, instructor_headers
+) -> None:
+    session = _create_session(client, instructor_headers)
+    session_id = session["id"]
+    _add_criterion(client, instructor_headers, session_id)
+    lane = _create_lane(client, instructor_headers, session_id, clock, "cascade")
+    client.post(
+        f"/api/v1/sessions/{session_id}/lanes/{lane['id']}/breaks",
+        headers=instructor_headers,
+        json={"after_slot_number": 1},
+    )
+
+    lane_deleted = client.delete(
+        f"/api/v1/sessions/{session_id}/lanes/{lane['id']}",
+        headers=instructor_headers,
+    )
+    assert lane_deleted.status_code == 204
+
+    second_lane = _create_lane(
+        client, instructor_headers, session_id, clock, "cascade2"
+    )
+    client.post(
+        f"/api/v1/sessions/{session_id}/lanes/{second_lane['id']}/breaks",
+        headers=instructor_headers,
+        json={"after_slot_number": 1},
+    )
+
+    deleted = client.delete(f"/api/v1/sessions/{session_id}", headers=instructor_headers)
+    assert deleted.status_code == 204
+    listed = client.get("/api/v1/sessions", headers=instructor_headers)
+    assert listed.status_code == 200
+    assert listed.json() == []
+
+
+def test_patch_can_clear_penalty_tiers_and_set_deadline(
+    client, instructor_headers
+) -> None:
+    session = _create_session(
+        client,
+        instructor_headers,
+        penalty_tiers=[{"min_late_minutes": 1, "penalty_percent": 10}],
+    )
+    response = client.patch(
+        f"/api/v1/sessions/{session['id']}",
+        headers=instructor_headers,
+        json={
+            "penalty_tiers": None,
+            "submission_deadline": "2026-01-19T23:59:00Z",
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["penalty_tiers"] == []
+    assert response.json()["submission_deadline"] == "2026-01-19T23:59:00Z"

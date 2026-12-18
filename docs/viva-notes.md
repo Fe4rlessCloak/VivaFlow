@@ -354,6 +354,7 @@ The proposal mentioned a Course Coordinator in one table but listed only three r
 - ✅ Proposal, glossary, decision records (ADRs), backend spec (Issue #1), ticket breakdown (#2–#14)
 - ✅ Clickable ripple-policy prototype on branch `prototype/ripple-policy` (not merged; decision recorded in ADR-0001)
 - ✅ **#2 — Backend scaffold, auth & RBAC foundation**: FastAPI app under `/api/v1` with Swagger/OpenAPI, PostgreSQL + SQLAlchemy 2.0 + Alembic initial migration, student registration, bcrypt password hashes, HS256 JWT login (8h default), profile endpoint, role dependencies, stable error envelope, idempotent account provisioning/seed CLI, and pytest HTTP-seam harness against real PostgreSQL with an injectable clock.
+- ✅ **#3 — Instructor drafts an Evaluation Session**: instructor-owned draft session CRUD with schedule, queue policy defaults, Submission Deadline, validated Late Penalty tiers, weighted Rubric Criteria with reported weight total and reorder, one Lane per assigned TA with reassignment/removal, and up to 2 scheduled Breaks per Lane (after-slot or clock window) validated against the session window; draft-only editing enforced.
 - ⏳ Remaining tickets follow the dependency graph on GitHub; the next frontier follows #2's dependents.
 
 ---
