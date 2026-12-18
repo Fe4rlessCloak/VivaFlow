@@ -1,0 +1,219 @@
+from __future__ import annotations
+
+from datetime import datetime
+from decimal import Decimal
+from enum import Enum
+
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Integer,
+    Numeric,
+    String,
+    UniqueConstraint,
+    text,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.db.base import Base
+from app.models.mixins import TimestampMixin
+
+
+class SessionStatus(str, Enum):
+    DRAFT = "draft"
+    OPEN = "open"
+    ACTIVE = "active"
+    COMPLETED = "completed"
+
+
+class BreakType(str, Enum):
+    SCHEDULED = "scheduled"
+    LIVE = "live"
+
+
+class EvaluationSession(TimestampMixin, Base):
+    __tablename__ = "evaluation_sessions"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('draft', 'open', 'active', 'completed')",
+            name="ck_evaluation_sessions_status",
+        ),
+        CheckConstraint(
+            "end_time > start_time",
+            name="ck_evaluation_sessions_window",
+        ),
+        CheckConstraint(
+            "slot_duration_mins > 0",
+            name="ck_evaluation_sessions_slot_duration",
+        ),
+        CheckConstraint(
+            "grace_minutes >= 0",
+            name="ck_evaluation_sessions_grace_minutes",
+        ),
+        CheckConstraint(
+            "requeue_window >= 0",
+            name="ck_evaluation_sessions_requeue_window",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    instructor_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    course_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    start_time: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    end_time: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    slot_duration_mins: Mapped[int] = mapped_column(Integer, nullable=False)
+    grace_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
+    requeue_window: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    submission_deadline: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    penalty_tiers: Mapped[list[dict]] = mapped_column(
+        "penalty_rule_json",
+        JSONB,
+        nullable=False,
+        default=list,
+        server_default=text("'[]'::jsonb"),
+    )
+    status: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default=SessionStatus.DRAFT.value,
+        server_default=SessionStatus.DRAFT.value,
+    )
+    timezone: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        default="Asia/Karachi",
+        server_default="Asia/Karachi",
+    )
+
+    rubric_criteria: Mapped[list[RubricCriterion]] = relationship(
+        back_populates="session",
+        cascade="all, delete-orphan",
+        order_by="RubricCriterion.display_order, RubricCriterion.id",
+    )
+    lanes: Mapped[list[Lane]] = relationship(
+        back_populates="session",
+        cascade="all, delete-orphan",
+        order_by="Lane.lane_order, Lane.id",
+    )
+
+    @property
+    def rubric_weight_total(self) -> Decimal:
+        return sum(
+            (criterion.weight_percent for criterion in self.rubric_criteria),
+            Decimal("0"),
+        )
+
+
+class RubricCriterion(TimestampMixin, Base):
+    __tablename__ = "rubric_criteria"
+    __table_args__ = (
+        CheckConstraint("max_score > 0", name="ck_rubric_criteria_max_score"),
+        CheckConstraint(
+            "weight_percent > 0 AND weight_percent <= 100",
+            name="ck_rubric_criteria_weight_percent",
+        ),
+        CheckConstraint(
+            "display_order >= 1", name="ck_rubric_criteria_display_order"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    session_id: Mapped[int] = mapped_column(
+        ForeignKey("evaluation_sessions.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    max_score: Mapped[Decimal] = mapped_column(Numeric(8, 2), nullable=False)
+    weight_percent: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False)
+    display_order: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    session: Mapped[EvaluationSession] = relationship(back_populates="rubric_criteria")
+
+
+class Lane(TimestampMixin, Base):
+    __tablename__ = "lanes"
+    __table_args__ = (
+        UniqueConstraint("session_id", "ta_id", name="uq_lanes_session_ta"),
+        UniqueConstraint(
+            "session_id", "lane_order", name="uq_lanes_session_lane_order"
+        ),
+        CheckConstraint("lane_order >= 1", name="ck_lanes_lane_order"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    session_id: Mapped[int] = mapped_column(
+        ForeignKey("evaluation_sessions.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    ta_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    lane_order: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    session: Mapped[EvaluationSession] = relationship(back_populates="lanes")
+    breaks: Mapped[list[LaneBreak]] = relationship(
+        back_populates="lane",
+        cascade="all, delete-orphan",
+        order_by="LaneBreak.id",
+    )
+
+
+class LaneBreak(TimestampMixin, Base):
+    __tablename__ = "lane_breaks"
+    __table_args__ = (
+        CheckConstraint(
+            "break_type IN ('scheduled', 'live')",
+            name="ck_lane_breaks_break_type",
+        ),
+        CheckConstraint(
+            "after_slot_number IS NULL OR after_slot_number >= 1",
+            name="ck_lane_breaks_after_slot_number",
+        ),
+        CheckConstraint(
+            "(after_slot_number IS NOT NULL "
+            "AND starts_at IS NULL AND ends_at IS NULL) "
+            "OR (after_slot_number IS NULL "
+            "AND starts_at IS NOT NULL AND ends_at IS NOT NULL "
+            "AND ends_at > starts_at)",
+            name="ck_lane_breaks_shape",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    lane_id: Mapped[int] = mapped_column(
+        ForeignKey("lanes.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    break_type: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default=BreakType.SCHEDULED.value,
+        server_default=BreakType.SCHEDULED.value,
+    )
+    after_slot_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    starts_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    ends_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    lane: Mapped[Lane] = relationship(back_populates="breaks")
