@@ -375,3 +375,221 @@ def test_analytics_empty_active_session_returns_zero_and_null_summaries(
             "pending_break_ends_at": None,
         }
     ]
+
+
+def test_analytics_active_session_reports_progress_duration_scores_per_ta_penalty_and_live_lanes(
+    client, clock
+) -> None:
+    env = _bootstrap(client, clock, ta_suffixes=["one", "two"])
+    lane_a, lane_b = env["lanes"]
+    students = {}
+    for suffix in ("a1", "a2", "a3", "a4", "bn"):
+        students[suffix] = _register_student(client, suffix)
+    for index, suffix in enumerate(("a1", "a2", "a3", "a4")):
+        _book(
+            client,
+            env["session_id"],
+            lane_a["slots"][index]["id"],
+            students[suffix][1],
+        )
+    _book(
+        client,
+        env["session_id"],
+        lane_b["slots"][0]["id"],
+        students["bn"][1],
+    )
+
+    _activate(client, env, clock)
+
+    clock.current = _at(1)
+    no_show = client.post(
+        f"/api/v1/sessions/{env['session_id']}/slots/{lane_b['slots'][0]['id']}/no-show",
+        headers=env["instructor_headers"],
+        json={"reason": "Did not arrive"},
+    )
+    assert no_show.status_code == 200, no_show.text
+    _check_in(
+        client,
+        env["session_id"],
+        lane_a["slots"][0]["id"],
+        students["a1"][1],
+        clock,
+        at_minutes=1,
+    )
+    _start(
+        client,
+        env["session_id"],
+        lane_a["slots"][0]["id"],
+        lane_a["ta_headers"],
+        clock,
+        at_minutes=2,
+    )
+    _check_in(
+        client,
+        env["session_id"],
+        lane_a["slots"][1]["id"],
+        students["a2"][1],
+        clock,
+        at_minutes=10,
+    )
+    _check_in(
+        client,
+        env["session_id"],
+        lane_a["slots"][2]["id"],
+        students["a3"][1],
+        clock,
+        at_minutes=12,
+    )
+    clock.current = _at(15)
+    active_break = client.post(
+        f"/api/v1/sessions/{env['session_id']}/lanes/{lane_b['id']}/live-breaks",
+        headers=lane_b["ta_headers"],
+        json={"duration_mins": 20, "note": "Coffee"},
+    )
+    assert active_break.status_code == 201, active_break.text
+    _complete(
+        client,
+        env["session_id"],
+        lane_a["slots"][0]["id"],
+        lane_a["ta_headers"],
+        clock,
+        at_minutes=20,
+        criterion_scores=_scores(env, {"Code": 8, "Viva": 5}),
+    )
+    _start(
+        client,
+        env["session_id"],
+        lane_a["slots"][1]["id"],
+        lane_a["ta_headers"],
+        clock,
+        at_minutes=20,
+    )
+    clock.current = _at(21)
+    draft = client.put(
+        f"/api/v1/sessions/{env['session_id']}/slots/{lane_a['slots'][1]['id']}/evaluation",
+        headers=lane_a["ta_headers"],
+        json={
+            "criterion_scores": _scores(env, {"Code": 9, "Viva": 9})
+        },
+    )
+    assert draft.status_code == 200, draft.text
+    pending_break = client.post(
+        f"/api/v1/sessions/{env['session_id']}/lanes/{lane_a['id']}/live-breaks",
+        headers=env["instructor_headers"],
+        json={"duration_mins": 10},
+    )
+    assert pending_break.status_code == 201, pending_break.text
+
+    clock.current = _at(22)
+    response = _analytics(client, env["session_id"], env["instructor_headers"])
+    assert response.status_code == 200, response.text
+    body = response.json()
+
+    assert body["session_id"] == env["session_id"]
+    assert body["status"] == "active"
+    assert body["generated_at"] == _iso(_at(22))
+    assert body["slot_progress"] == {
+        "total": 8,
+        "open": 3,
+        "waiting": 1,
+        "checked_in": 1,
+        "in_progress": 1,
+        "completed": 1,
+        "no_show": 1,
+    }
+    assert body["duration"] == {
+        "planned_minutes": 15,
+        "completed_count": 1,
+        "average_minutes": 18.0,
+        "min_minutes": 18.0,
+        "max_minutes": 18.0,
+        "actual_durations_minutes": [18.0],
+    }
+    assert body["score_distribution"] == {
+        "count": 1,
+        "mean": 62.0,
+        "median": 62.0,
+        "min": 62.0,
+        "max": 62.0,
+    }
+    a2 = students["a2"][0]
+    assert body["per_ta"] == [
+        {
+            "ta_id": lane_a["ta_id"],
+            "ta_full_name": lane_a["ta_full_name"],
+            "lane_id": lane_a["id"],
+            "lane_order": 1,
+            "evaluation_count": 1,
+            "average_final_score": 62.0,
+            "average_raw_weighted_score": 62.0,
+            "average_awarded_percent": 65.0,
+        },
+        {
+            "ta_id": lane_b["ta_id"],
+            "ta_full_name": lane_b["ta_full_name"],
+            "lane_id": lane_b["id"],
+            "lane_order": 2,
+            "evaluation_count": 0,
+            "average_final_score": None,
+            "average_raw_weighted_score": None,
+            "average_awarded_percent": None,
+        },
+    ]
+    assert body["penalty"] == {
+        "evaluated_count": 1,
+        "penalized_count": 0,
+        "average_penalty_percent": None,
+        "total_penalty_percent": 0.0,
+        "average_deduction": None,
+        "total_deduction": 0.0,
+        "override_count": 0,
+    }
+    assert body["lanes"] == [
+        {
+            "lane_id": lane_a["id"],
+            "lane_order": 1,
+            "ta_id": lane_a["ta_id"],
+            "ta_full_name": lane_a["ta_full_name"],
+            "slot_progress": {
+                "total": 4,
+                "open": 0,
+                "waiting": 1,
+                "checked_in": 1,
+                "in_progress": 1,
+                "completed": 1,
+                "no_show": 0,
+            },
+            "current_viva": {
+                "slot_id": lane_a["slots"][1]["id"],
+                "slot_number": 2,
+                "student_id": a2["id"],
+                "student_full_name": "Student a2",
+                "student_registration_number": "FA23-BCS-Q13-A2",
+                "actual_start": _iso(_at(20)),
+            },
+            "on_break": False,
+            "break_ends_at": None,
+            "break_status": "pending",
+            "pending_break_ends_at": _iso(_at(45)),
+        },
+        {
+            "lane_id": lane_b["id"],
+            "lane_order": 2,
+            "ta_id": lane_b["ta_id"],
+            "ta_full_name": lane_b["ta_full_name"],
+            "slot_progress": {
+                "total": 4,
+                "open": 3,
+                "waiting": 0,
+                "checked_in": 0,
+                "in_progress": 0,
+                "completed": 0,
+                "no_show": 1,
+            },
+            "current_viva": None,
+            "on_break": True,
+            "break_ends_at": _iso(_at(35)),
+            "break_status": "active",
+            "pending_break_ends_at": None,
+        },
+    ]
