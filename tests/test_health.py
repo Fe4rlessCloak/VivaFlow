@@ -17,8 +17,17 @@ def test_openapi_and_swagger_docs_are_exposed() -> None:
         docs = client.get("/docs")
 
     assert openapi.status_code == 200
-    paths = openapi.json()["paths"]
+    schema = openapi.json()
+    paths = schema["paths"]
     assert "/api/v1/health" in paths
+    assert "/api/v1/auth/register" in paths
+    assert "/api/v1/auth/login" in paths
+    assert "/api/v1/auth/me" in paths
+    security_schemes = schema["components"]["securitySchemes"]
+    assert any(
+        scheme.get("type") == "http" and scheme.get("scheme") == "bearer"
+        for scheme in security_schemes.values()
+    )
     assert docs.status_code == 200
     assert "swagger-ui" in docs.text.lower()
 
