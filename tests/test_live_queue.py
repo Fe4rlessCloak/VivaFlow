@@ -545,3 +545,180 @@ def test_student_live_view_shows_own_position_and_no_peer_data(
     assert peer_body["slot"]["id"] == env["slots"][2]["id"]
     assert "Private Ayesha" not in peer_b_view.text
     assert student_a["id"] != peer_b["id"]
+
+
+def _start(
+    client,
+    session_id: int,
+    slot_id: int,
+    headers: dict[str, str],
+):
+    return client.post(
+        f"/api/v1/sessions/{session_id}/slots/{slot_id}/start",
+        headers=headers,
+    )
+
+
+def test_start_marks_in_progress_and_records_event_with_projection(
+    client, clock
+) -> None:
+    env = _bootstrap_lane(client, clock)
+    student_a, student_a_headers = _register_student(client, "start-a")
+    _, student_b_headers = _register_student(client, "start-b")
+    first_slot_id = env["slots"][0]["id"]
+    second_slot_id = env["slots"][1]["id"]
+    _book(client, env["session_id"], first_slot_id, student_a_headers)
+    _book(client, env["session_id"], second_slot_id, student_b_headers)
+    _activate(client, env["session_id"], env["instructor_headers"], clock)
+
+    clock.current = _at(1)
+    assert (
+        _check_in(
+            client, env["session_id"], first_slot_id, student_a_headers
+        ).status_code
+        == 200
+    )
+    clock.current = _at(2)
+    response = _start(
+        client, env["session_id"], first_slot_id, env["ta_headers"]
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["id"] == first_slot_id
+    assert body["student_id"] == student_a["id"]
+    assert body["status"] == "in_progress"
+    assert body["check_in_time"] == _iso(_at(1))
+    assert body["actual_start"] == _iso(_at(2))
+    assert body["actual_end"] is None
+
+    queue = client.get(
+        f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}/queue",
+        headers=env["instructor_headers"],
+    )
+    assert queue.status_code == 200, queue.text
+    queue_body = queue.json()
+    assert queue_body["in_progress_slot_id"] == first_slot_id
+    assert queue_body["next_unresolved_slot_id"] == first_slot_id
+    assert queue_body["slots"][0]["status"] == "in_progress"
+    assert queue_body["slots"][1]["estimated_start"] == _iso(_at(17))
+
+    live = client.get(
+        f"/api/v1/sessions/{env['session_id']}/me/live",
+        headers=student_a_headers,
+    )
+    assert live.status_code == 200, live.text
+    live_body = live.json()
+    assert live_body["viva_in_progress"] is True
+    assert live_body["current_projected_end"] == _iso(_at(17))
+    assert live_body["position"] == 1
+    assert live_body["slot"]["status"] == "in_progress"
+    assert live_body["slot"]["actual_start"] == _iso(_at(2))
+
+    events = client.get(
+        f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}/queue-events",
+        headers=env["ta_headers"],
+    )
+    assert events.status_code == 200, events.text
+    assert [
+        (event["event_type"], event["actor_id"], event["created_at"])
+        for event in events.json()
+    ] == [
+        ("check_in", student_a["id"], _iso(_at(1))),
+        ("start", env["ta_id"], _iso(_at(2))),
+    ]
+    assert all(event["slot_id"] == first_slot_id for event in events.json())
+
+
+def test_start_guards_unchecked_not_next_in_progress_non_active_and_scope(
+    client, clock
+) -> None:
+    env = _bootstrap_lane(client, clock, second_ta_suffix="two")
+    assert env["second_ta"] is not None
+    student_a, student_a_headers = _register_student(client, "startguard-a")
+    _, student_b_headers = _register_student(client, "startguard-b")
+    first_slot_id = env["slots"][0]["id"]
+    second_slot_id = env["slots"][1]["id"]
+    _book(client, env["session_id"], first_slot_id, student_a_headers)
+    _book(client, env["session_id"], second_slot_id, student_b_headers)
+
+    open_attempt = _start(
+        client, env["session_id"], first_slot_id, env["ta_headers"]
+    )
+    assert_error_envelope(open_attempt, 409, "session_not_active")
+
+    _activate(client, env["session_id"], env["instructor_headers"], clock)
+    clock.current = _at(1)
+    unchecked = _start(
+        client, env["session_id"], first_slot_id, env["ta_headers"]
+    )
+    assert_error_envelope(unchecked, 409, "slot_not_checked_in")
+
+    assert (
+        _check_in(
+            client, env["session_id"], second_slot_id, student_b_headers
+        ).status_code
+        == 200
+    )
+    not_next = _start(
+        client, env["session_id"], second_slot_id, env["ta_headers"]
+    )
+    error = assert_error_envelope(not_next, 409, "slot_not_next")
+    assert error["details"] == {"blocking_slot_id": first_slot_id}
+
+    unauth = client.post(
+        f"/api/v1/sessions/{env['session_id']}/slots/{first_slot_id}/start"
+    )
+    assert_error_envelope(unauth, 401, "not_authenticated")
+    student_attempt = _start(
+        client, env["session_id"], first_slot_id, student_a_headers
+    )
+    assert_error_envelope(student_attempt, 403, "forbidden")
+    other_ta = _start(
+        client, env["session_id"], first_slot_id, env["second_ta"]["headers"]
+    )
+    assert_error_envelope(other_ta, 404, "lane_not_found")
+
+    provision_user(
+        now=clock.now(),
+        role="instructor",
+        full_name="Dr Imran Malik",
+        registration_number="STAFF-INS-Q7-B",
+        email="imran.q7@vivaflow.dev",
+        password="other-instructor-pass",
+    )
+    other_instructor_headers = auth_headers(
+        login_token(client, "imran.q7@vivaflow.dev", "other-instructor-pass")
+    )
+    other_instructor = _start(
+        client, env["session_id"], first_slot_id, other_instructor_headers
+    )
+    assert_error_envelope(other_instructor, 404, "session_not_found")
+    missing_session = _start(
+        client, 999999, first_slot_id, env["ta_headers"]
+    )
+    assert_error_envelope(missing_session, 404, "session_not_found")
+    missing_slot = _start(client, env["session_id"], 999999, env["ta_headers"])
+    assert_error_envelope(missing_slot, 404, "slot_not_found")
+
+    clock.current = _at(2)
+    checked_in = _check_in(
+        client, env["session_id"], first_slot_id, student_a_headers
+    )
+    assert checked_in.status_code == 200, checked_in.text
+    started = _start(
+        client, env["session_id"], first_slot_id, env["ta_headers"]
+    )
+    assert started.status_code == 200, started.text
+    in_progress_attempt = _start(
+        client, env["session_id"], second_slot_id, env["ta_headers"]
+    )
+    assert_error_envelope(in_progress_attempt, 409, "viva_in_progress")
+    events = client.get(
+        f"/api/v1/sessions/{env['session_id']}/lanes/{env['lane_id']}/queue-events",
+        headers=env["ta_headers"],
+    )
+    assert [event["event_type"] for event in events.json()] == [
+        "check_in",
+        "check_in",
+        "start",
+    ]

@@ -65,6 +65,48 @@ def check_in(
     return SlotRead.model_validate(slot)
 
 
+@router.post(
+    "/{session_id}/slots/{slot_id}/start",
+    response_model=SlotRead,
+)
+def start_viva(
+    session_id: int,
+    slot_id: int,
+    db: DbSession,
+    now: Now,
+    current_user: StaffUser,
+) -> SlotRead:
+    slot = queue_service.start_slot(
+        db,
+        session_id=session_id,
+        slot_id=slot_id,
+        actor=current_user,
+        now=now,
+    )
+    return SlotRead.model_validate(slot)
+
+
+@router.post(
+    "/{session_id}/slots/{slot_id}/complete",
+    response_model=SlotRead,
+)
+def complete_viva(
+    session_id: int,
+    slot_id: int,
+    db: DbSession,
+    now: Now,
+    current_user: StaffUser,
+) -> SlotRead:
+    slot = queue_service.complete_slot(
+        db,
+        session_id=session_id,
+        slot_id=slot_id,
+        actor=current_user,
+        now=now,
+    )
+    return SlotRead.model_validate(slot)
+
+
 @router.get(
     "/{session_id}/lanes/{lane_id}/queue",
     response_model=LaneQueueRead,

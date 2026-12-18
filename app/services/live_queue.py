@@ -67,6 +67,49 @@ def booking_not_found() -> AppError:
     )
 
 
+def slot_not_checked_in() -> AppError:
+    return AppError(
+        409,
+        "slot_not_checked_in",
+        "The Slot's student is not checked in.",
+    )
+
+
+def slot_not_next(blocking_slot_id: int) -> AppError:
+    return AppError(
+        409,
+        "slot_not_next",
+        "Slot is not the next unresolved Slot in the Lane queue.",
+        details={"blocking_slot_id": blocking_slot_id},
+    )
+
+
+def viva_in_progress(blocking_slot_id: int) -> AppError:
+    return AppError(
+        409,
+        "viva_in_progress",
+        "A viva is already in progress in this Lane.",
+        details={"slot_id": blocking_slot_id},
+    )
+
+
+def slot_not_in_progress() -> AppError:
+    return AppError(
+        409,
+        "slot_not_in_progress",
+        "Slot does not have a viva in progress.",
+    )
+
+
+def lane_on_break(break_ends_at: datetime) -> AppError:
+    return AppError(
+        409,
+        "lane_on_break",
+        "Lane is on a live Break and cannot start a viva yet.",
+        details={"break_ends_at": break_ends_at.isoformat()},
+    )
+
+
 @dataclass
 class LaneQueueSnapshot:
     session: EvaluationSession
@@ -363,6 +406,168 @@ def get_student_live_view(
         on_break=on_break,
         break_ends_at=break_ends_at,
     )
+
+
+def resolve_staff_slot_context(
+    db: Session,
+    *,
+    session_id: int,
+    slot_id: int,
+    user: User,
+) -> tuple[EvaluationSession, Lane, Slot]:
+    session = db.get(EvaluationSession, session_id)
+    if session is None:
+        raise session_not_found()
+    role = Role(user.role)
+    if role == Role.INSTRUCTOR:
+        if session.instructor_id != user.id:
+            raise session_not_found()
+        slot = db.scalar(
+            select(Slot).where(
+                Slot.id == slot_id,
+                Slot.session_id == session.id,
+            )
+        )
+        if slot is None:
+            raise slot_not_found()
+        lane = db.get(Lane, slot.lane_id)
+        if lane is None or lane.session_id != session.id:
+            raise lane_not_found()
+        return session, lane, slot
+    if role == Role.TA:
+        assigned_lane = db.scalar(
+            select(Lane).where(
+                Lane.session_id == session.id,
+                Lane.ta_id == user.id,
+            )
+        )
+        if assigned_lane is None:
+            raise session_not_found()
+        slot = db.scalar(
+            select(Slot).where(
+                Slot.id == slot_id,
+                Slot.session_id == session.id,
+            )
+        )
+        if slot is None:
+            raise slot_not_found()
+        lane = db.get(Lane, slot.lane_id)
+        if lane is None or lane.ta_id != user.id:
+            raise lane_not_found()
+        return session, lane, slot
+    raise AppError(403, "forbidden", "Staff access is required.")
+
+
+def start_slot(
+    db: Session,
+    *,
+    session_id: int,
+    slot_id: int,
+    actor: User,
+    now: datetime,
+) -> Slot:
+    session, lane, slot = resolve_staff_slot_context(
+        db, session_id=session_id, slot_id=slot_id, user=actor
+    )
+    if session.status != SessionStatus.ACTIVE.value:
+        raise session_not_active()
+
+    slots = lock_lane_slots(db, lane.id)
+    target = next((item for item in slots if item.id == slot.id), None)
+    if target is None:
+        raise slot_not_found()
+
+    in_progress = next(
+        (
+            item
+            for item in slots
+            if item.status == SlotStatus.IN_PROGRESS.value
+        ),
+        None,
+    )
+    if in_progress is not None:
+        raise viva_in_progress(in_progress.id)
+    if target.status != SlotStatus.CHECKED_IN.value:
+        raise slot_not_checked_in()
+
+    next_unresolved = next(
+        (
+            item
+            for item in slots
+            if item.status in UNRESOLVED_SLOT_STATUSES
+        ),
+        None,
+    )
+    if next_unresolved is None or next_unresolved.id != target.id:
+        blocking_id = (
+            next_unresolved.id if next_unresolved is not None else target.id
+        )
+        raise slot_not_next(blocking_id)
+
+    break_end = get_active_live_break_end(lane, now)
+    if break_end is not None and break_end > now:
+        raise lane_on_break(break_end)
+
+    target.status = SlotStatus.IN_PROGRESS.value
+    target.actual_start = now
+    target.updated_at = now
+    record_queue_event(
+        db,
+        session_id=session.id,
+        lane_id=lane.id,
+        slot_id=target.id,
+        event_type=QueueEventType.START,
+        actor_id=actor.id,
+        now=now,
+    )
+    recalculate_lane(
+        db, session=session, lane=lane, slots=slots, now=now
+    )
+    db.commit()
+    db.refresh(target)
+    return target
+
+
+def complete_slot(
+    db: Session,
+    *,
+    session_id: int,
+    slot_id: int,
+    actor: User,
+    now: datetime,
+) -> Slot:
+    session, lane, slot = resolve_staff_slot_context(
+        db, session_id=session_id, slot_id=slot_id, user=actor
+    )
+    if session.status != SessionStatus.ACTIVE.value:
+        raise session_not_active()
+
+    slots = lock_lane_slots(db, lane.id)
+    target = next((item for item in slots if item.id == slot.id), None)
+    if target is None:
+        raise slot_not_found()
+    if target.status != SlotStatus.IN_PROGRESS.value:
+        raise slot_not_in_progress()
+
+    target.status = SlotStatus.COMPLETED.value
+    target.actual_end = now
+    target.updated_at = now
+    record_queue_event(
+        db,
+        session_id=session.id,
+        lane_id=lane.id,
+        slot_id=target.id,
+        event_type=QueueEventType.COMPLETE,
+        actor_id=actor.id,
+        now=now,
+    )
+    # Ticket #10 finalizes the Slot's Evaluation in this same transaction.
+    recalculate_lane(
+        db, session=session, lane=lane, slots=slots, now=now
+    )
+    db.commit()
+    db.refresh(target)
+    return target
 
 
 def list_queue_events(
