@@ -949,3 +949,38 @@ def test_audit_trail_is_chronological_scoped_paginated_and_append_only(
     after_attempts = _read_audit_logs(client, env)
     assert after_attempts.status_code == 200, after_attempts.text
     assert after_attempts.json() == entries
+
+
+def test_analytics_penalty_override_count_tracks_overridden_evaluations(
+    client, clock
+) -> None:
+    env = _setup_finalized(client, clock)
+    analytics_url = f"/api/v1/sessions/{env['session_id']}/analytics"
+
+    before = client.get(analytics_url, headers=env["instructor_headers"])
+    assert before.status_code == 200, before.text
+    assert before.json()["penalty"]["override_count"] == 0
+
+    clock.current = _at(30)
+    first = _correct(
+        client,
+        env,
+        {"penalty_percent": 25, "reason": "Adjust late penalty"},
+    )
+    assert first.status_code == 200, first.text
+    across_override = client.get(analytics_url, headers=env["instructor_headers"])
+    assert across_override.status_code == 200, across_override.text
+    assert across_override.json()["penalty"]["override_count"] == 1
+
+    clock.current = _at(32)
+    second = _correct(
+        client,
+        env,
+        {"criterion_scores": [{"criterion_id": _criterion_id(env, "Viva"), "awarded_score": 6}], "reason": "Score review"},
+    )
+    assert second.status_code == 200, second.text
+    after_score_correction = client.get(
+        analytics_url, headers=env["instructor_headers"]
+    )
+    assert after_score_correction.status_code == 200, after_score_correction.text
+    assert after_score_correction.json()["penalty"]["override_count"] == 1

@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP, localcontext
 from fractions import Fraction
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, aliased, selectinload
 
 from app.core.errors import AppError
@@ -221,13 +221,19 @@ def _load_finalized_evaluations(
 
 
 def _count_penalty_overrides(db: Session, session_id: int) -> int:
-    """Count audited post-finalization penalty overrides for the session.
-
-    Ticket #12 adds immutable Score Audit Logs; until that table is wired in,
-    no penalty override records exist for this session, so the count is 0.
-    """
-    del db, session_id
-    return 0
+    """Count finalized Evaluations whose Late Penalty was overridden."""
+    return int(
+        db.scalar(
+            select(func.count(Evaluation.id))
+            .join(Slot, Evaluation.slot_id == Slot.id)
+            .where(
+                Slot.session_id == session_id,
+                Evaluation.finalized_at.is_not(None),
+                Evaluation.penalty_overridden.is_(True),
+            )
+        )
+        or 0
+    )
 
 
 def _build_analytics(
