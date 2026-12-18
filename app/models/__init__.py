@@ -1,6 +1,11 @@
 from app.models.evaluation import CriterionScore, Evaluation
 from app.models.mixins import TimestampMixin
 from app.models.queue import QueueEvent, QueueEventType
+from app.models.submission_import import (
+    SubmissionImport,
+    SubmissionImportOutcome,
+    SubmissionImportRow,
+)
 from app.models.session import (
     BreakType,
     EvaluationSession,
@@ -29,6 +34,9 @@ __all__ = [
     "SessionStatus",
     "Slot",
     "SlotStatus",
+    "SubmissionImport",
+    "SubmissionImportOutcome",
+    "SubmissionImportRow",
     "TimestampMixin",
     "User",
 ]

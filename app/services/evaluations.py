@@ -28,6 +28,7 @@ from app.services.scoring import (
     compute_final_score,
     compute_weighted_raw_score,
     quantize_awarded_score,
+    select_late_penalty_percent,
 )
 
 
@@ -349,8 +350,14 @@ def finalize_evaluation_for_completion(
             for criterion in criteria
         ]
     )
-    penalty_percent = ZERO
-    penalty_applied = False
+    penalty_percent = select_late_penalty_percent(
+        submission_time=slot.submission_time,
+        submission_deadline=session.submission_deadline,
+        penalty_tiers=session.penalty_tiers,
+    )
+    # True only when a positive tier percentage was matched; a 0% tier,
+    # on-time submission, or missing timestamp leaves it false.
+    penalty_applied = penalty_percent > ZERO
     final_score = compute_final_score(
         raw_weighted_score, penalty_percent
     )
