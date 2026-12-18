@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -28,6 +29,40 @@ class AccountConflictError(Exception):
 class ProvisionResult:
     user: User
     created: bool
+
+
+@dataclass(frozen=True)
+class SeedAccount:
+    role: Role
+    full_name: str
+    registration_number: str
+    email: str
+    password: str
+
+
+DEFAULT_SEED_ACCOUNTS: tuple[SeedAccount, ...] = (
+    SeedAccount(
+        role=Role.INSTRUCTOR,
+        full_name="Demo Instructor",
+        registration_number="STAFF-INS-001",
+        email="instructor@vivaflow.dev",
+        password="instructor123",
+    ),
+    SeedAccount(
+        role=Role.TA,
+        full_name="Demo TA",
+        registration_number="STAFF-TA-001",
+        email="ta@vivaflow.dev",
+        password="ta123456",
+    ),
+    SeedAccount(
+        role=Role.STUDENT,
+        full_name="Demo Student",
+        registration_number="FA23-BCS-101",
+        email="student@vivaflow.dev",
+        password="student123",
+    ),
+)
 
 
 def _coerce_role(role: Role | str) -> Role:
@@ -146,3 +181,24 @@ def provision_account(
             "An account already exists with different details.",
         )
     return ProvisionResult(user=existing, created=False)
+
+
+def seed_accounts(
+    session: Session,
+    accounts: Sequence[SeedAccount] | None = None,
+    *,
+    now: datetime | None = None,
+) -> list[ProvisionResult]:
+    selected = list(accounts) if accounts is not None else list(DEFAULT_SEED_ACCOUNTS)
+    return [
+        provision_account(
+            session,
+            full_name=account.full_name,
+            registration_number=account.registration_number,
+            email=account.email,
+            password=account.password,
+            role=account.role,
+            now=now,
+        )
+        for account in selected
+    ]
