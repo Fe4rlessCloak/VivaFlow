@@ -1,4 +1,5 @@
 from app.models.mixins import TimestampMixin
+from app.models.queue import QueueEvent, QueueEventType
 from app.models.session import (
     BreakType,
     EvaluationSession,
@@ -16,6 +17,8 @@ __all__ = [
     "EvaluationSession",
     "Lane",
     "LaneBreak",
+    "QueueEvent",
+    "QueueEventType",
     "Role",
     "RubricCriterion",
     "SessionStatus",
