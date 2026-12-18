@@ -386,3 +386,329 @@ def test_auto_assign_reports_overflow_for_eligible_students_beyond_free_slots(
     slots_by_id = {slot["id"]: slot for slot in owner_view.json()["slots"]}
     assert slots_by_id[ordered_slots[0]["id"]]["student_id"] == students["d"]["id"]
     assert slots_by_id[ordered_slots[1]["id"]]["student_id"] == students["b"]["id"]
+
+
+def test_auto_assign_trims_and_normalizes_registration_numbers_and_emails(
+    client, app, clock
+) -> None:
+    instructor_headers = _setup_instructor(client, clock)
+    session = _create_open_session(
+        client,
+        clock,
+        instructor_headers,
+        start_time="2026-01-20T09:00:00Z",
+        end_time="2026-01-20T09:30:00Z",
+        slot_duration_mins=15,
+    )
+    ordered_slots = _ordered_free_slots(session)
+    student_a = _register_student(client, "a")
+    student_b = _register_student(client, "b")
+    _use_seed(app, 1)
+    entries = [
+        f"  {student_a['registration_number'].lower()}  ",
+        f"  {student_b['email'].upper()} ",
+    ]
+
+    response = client.post(
+        _auto_assign_url(session["id"]),
+        headers=instructor_headers,
+        json={"entries": entries},
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["summary"]["assigned"] == 2
+    assert [entry["input"] for entry in body["entries"]] == entries
+    assert [entry["outcome"] for entry in body["entries"]] == [
+        "assigned",
+        "assigned",
+    ]
+    # Seeded shuffle of [A, B] with random.Random(1) is [B, A].
+    assert body["entries"][0]["student_id"] == student_a["id"]
+    assert body["entries"][0]["slot_id"] == ordered_slots[1]["id"]
+    assert body["entries"][1]["student_id"] == student_b["id"]
+    assert body["entries"][1]["slot_id"] == ordered_slots[0]["id"]
+
+
+def test_auto_assign_reports_unmatched_ineligible_invalid_and_duplicate_entries(
+    client, app, clock
+) -> None:
+    instructor_headers = _setup_instructor(client, clock)
+    session = _create_open_session(
+        client,
+        clock,
+        instructor_headers,
+        start_time="2026-01-20T09:00:00Z",
+        end_time="2026-01-20T09:30:00Z",
+        slot_duration_mins=15,
+    )
+    ordered_slots = _ordered_free_slots(session)
+    student_a = _register_student(client, "a")
+    student_b = _register_student(client, "b")
+    ta_registration = "STAFF-TA-A6-ONE"
+    entries = [
+        student_a["registration_number"],
+        student_b["email"],
+        student_a["email"],
+        "NOPE-999",
+        f"  {ta_registration.lower()} ",
+        "   ",
+        student_b["registration_number"],
+        "nobody@example.com",
+    ]
+    _use_seed(app, 1)
+    # Seeded shuffle of [A, B] with random.Random(1) is [B, A].
+
+    response = client.post(
+        _auto_assign_url(session["id"]),
+        headers=instructor_headers,
+        json={"entries": entries},
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["summary"] == {
+        "total": 8,
+        "assigned": 2,
+        "already_booked": 0,
+        "unmatched": 2,
+        "ineligible": 3,
+        "invalid": 1,
+        "overflow": 0,
+    }
+    rows = body["entries"]
+    assert [row["row_number"] for row in rows] == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert [row["input"] for row in rows] == entries
+    assert [row["outcome"] for row in rows] == [
+        "assigned",
+        "assigned",
+        "ineligible",
+        "unmatched",
+        "ineligible",
+        "invalid",
+        "ineligible",
+        "unmatched",
+    ]
+    assert rows[0]["student_id"] == student_a["id"]
+    assert rows[0]["slot_id"] == ordered_slots[1]["id"]
+    assert rows[1]["student_id"] == student_b["id"]
+    assert rows[1]["slot_id"] == ordered_slots[0]["id"]
+    assert rows[2]["student_id"] == student_a["id"]
+    assert rows[6]["student_id"] == student_b["id"]
+    assert rows[4]["student_id"] is None
+    for row in [rows[2], rows[3], rows[4], rows[5], rows[6], rows[7]]:
+        assert row["slot_id"] is None
+        assert row["lane_id"] is None
+        assert row["slot_number"] is None
+        assert row["scheduled_start"] is None
+        assert isinstance(row["message"], str) and row["message"]
+
+    owner_view = client.get(
+        f"/api/v1/sessions/{session['id']}", headers=instructor_headers
+    )
+    slots_by_id = {slot["id"]: slot for slot in owner_view.json()["slots"]}
+    assert slots_by_id[ordered_slots[0]["id"]]["student_id"] == student_b["id"]
+    assert slots_by_id[ordered_slots[1]["id"]]["student_id"] == student_a["id"]
+    assigned_count = sum(
+        1
+        for slot in slots_by_id.values()
+        if slot["student_id"] in {student_a["id"], student_b["id"]}
+    )
+    assert assigned_count == 2
+
+
+def test_assigned_ta_can_auto_assign_across_session_lanes(
+    client, app, clock
+) -> None:
+    instructor_headers = _setup_instructor(client, clock)
+    session = _create_open_session(
+        client,
+        clock,
+        instructor_headers,
+        ta_suffixes=("one", "two"),
+        start_time="2026-01-20T09:00:00Z",
+        end_time="2026-01-20T09:15:00Z",
+        slot_duration_mins=15,
+    )
+    ordered_slots = _ordered_free_slots(session)
+    assert len(ordered_slots) == 2
+    student_a = _register_student(client, "a")
+    student_b = _register_student(client, "b")
+    ta_token = login_token(client, "ta.one.a6@vivaflow.dev", "ta-password-123")
+    _use_seed(app, 7)
+    # Seeded shuffle of [A, B] with random.Random(7) is [A, B].
+
+    response = client.post(
+        _auto_assign_url(session["id"]),
+        headers=auth_headers(ta_token),
+        json={
+            "entries": [
+                student_a["registration_number"],
+                student_b["registration_number"],
+            ]
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["summary"]["assigned"] == 2
+    assert body["entries"][0]["slot_id"] == ordered_slots[0]["id"]
+    assert body["entries"][0]["lane_id"] == session["lanes"][0]["id"]
+    assert body["entries"][1]["slot_id"] == ordered_slots[1]["id"]
+    assert body["entries"][1]["lane_id"] == session["lanes"][1]["id"]
+
+
+def test_auto_assign_respects_role_ownership_and_missing_session_boundaries(
+    client, app, clock
+) -> None:
+    instructor_headers = _setup_instructor(client, clock)
+    session = _create_open_session(client, clock, instructor_headers)
+    _provision_ta(clock, "two")
+    unassigned_ta_headers = auth_headers(
+        login_token(client, "ta.two.a6@vivaflow.dev", "ta-password-123")
+    )
+    provision_user(
+        now=clock.now(),
+        role=Role.INSTRUCTOR,
+        full_name="Dr Other Instructor",
+        registration_number="STAFF-INS-A6-OTHER",
+        email="other.instructor.a6@vivaflow.dev",
+        password="other-instructor-pass",
+    )
+    other_instructor_headers = auth_headers(
+        login_token(
+            client,
+            "other.instructor.a6@vivaflow.dev",
+            "other-instructor-pass",
+        )
+    )
+    student = _register_student(client, "a")
+    student_headers = _login_student(client, "a")
+    payload = {"entries": [student["registration_number"]]}
+    url = _auto_assign_url(session["id"])
+
+    unauth = client.post(url, json=payload)
+    assert_error_envelope(unauth, 401, "not_authenticated")
+    student_attempt = client.post(
+        url, headers=student_headers, json=payload
+    )
+    assert_error_envelope(student_attempt, 403, "forbidden")
+    unassigned_ta_attempt = client.post(
+        url, headers=unassigned_ta_headers, json=payload
+    )
+    assert_error_envelope(unassigned_ta_attempt, 404, "session_not_found")
+    other_instructor_attempt = client.post(
+        url, headers=other_instructor_headers, json=payload
+    )
+    assert_error_envelope(other_instructor_attempt, 404, "session_not_found")
+    missing_session = client.post(
+        _auto_assign_url(999999), headers=instructor_headers, json=payload
+    )
+    assert_error_envelope(missing_session, 404, "session_not_found")
+
+    owner_view = client.get(
+        f"/api/v1/sessions/{session['id']}", headers=instructor_headers
+    )
+    assert owner_view.status_code == 200
+    assert all(
+        slot["status"] == "open" and slot["student_id"] is None
+        for slot in owner_view.json()["slots"]
+    )
+
+
+def test_auto_assign_is_open_only_across_draft_active_and_completed(
+    client, app, clock
+) -> None:
+    instructor_headers = _setup_instructor(client, clock)
+    student = _register_student(client, "a")
+    payload = {"entries": [student["registration_number"]]}
+
+    draft_payload = session_payload()
+    draft_payload["submission_deadline"] = "2026-01-19T23:59:00Z"
+    draft = client.post(
+        "/api/v1/sessions", headers=instructor_headers, json=draft_payload
+    )
+    assert draft.status_code == 201, draft.text
+    draft_attempt = client.post(
+        _auto_assign_url(draft.json()["id"]),
+        headers=instructor_headers,
+        json=payload,
+    )
+    assert_error_envelope(draft_attempt, 409, "session_not_open")
+
+    session = _create_open_session(client, clock, instructor_headers)
+    _use_seed(app, 7)
+    started = client.post(
+        f"/api/v1/sessions/{session['id']}/start",
+        headers=instructor_headers,
+    )
+    assert started.status_code == 200, started.text
+    active_attempt = client.post(
+        _auto_assign_url(session["id"]),
+        headers=instructor_headers,
+        json=payload,
+    )
+    assert_error_envelope(active_attempt, 409, "session_not_open")
+
+    completed = client.post(
+        f"/api/v1/sessions/{session['id']}/complete",
+        headers=instructor_headers,
+    )
+    assert completed.status_code == 200, completed.text
+    completed_attempt = client.post(
+        _auto_assign_url(session["id"]),
+        headers=instructor_headers,
+        json=payload,
+    )
+    assert_error_envelope(completed_attempt, 409, "session_not_open")
+
+    owner_view = client.get(
+        f"/api/v1/sessions/{session['id']}", headers=instructor_headers
+    )
+    assert owner_view.status_code == 200
+    assert all(
+        slot["status"] == "open" and slot["student_id"] is None
+        for slot in owner_view.json()["slots"]
+    )
+
+
+def test_auto_assign_uses_injected_rng_for_deterministic_shuffle(
+    client, app, clock
+) -> None:
+    instructor_headers = _setup_instructor(client, clock)
+    session = _create_open_session(
+        client,
+        clock,
+        instructor_headers,
+        start_time="2026-01-20T09:00:00Z",
+        end_time="2026-01-20T09:45:00Z",
+        slot_duration_mins=15,
+    )
+    ordered_slots = _ordered_free_slots(session)
+    assert len(ordered_slots) == 3
+    students = {
+        suffix: _register_student(client, suffix) for suffix in ("a", "b", "c")
+    }
+    entries = [
+        students[suffix]["registration_number"] for suffix in ("a", "b", "c")
+    ]
+    _use_seed(app, 0)
+    # Seeded shuffle of [A, B, C] with random.Random(0) is [A, C, B].
+
+    response = client.post(
+        _auto_assign_url(session["id"]),
+        headers=instructor_headers,
+        json={"entries": entries},
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["summary"]["assigned"] == 3
+    assignments = {
+        entry["student_id"]: entry["slot_id"] for entry in body["entries"]
+    }
+    assert assignments == {
+        students["a"]["id"]: ordered_slots[0]["id"],
+        students["b"]["id"]: ordered_slots[2]["id"],
+        students["c"]["id"]: ordered_slots[1]["id"],
+    }

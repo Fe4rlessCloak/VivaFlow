@@ -115,9 +115,32 @@ def auto_assign(
 
     reported: dict[int, AutoAssignEntryRead] = {}
     eligible: list[tuple[int, str, User]] = []
+    seen_student_ids: set[int] = set()
     for row_number, raw_entry in enumerate(entries, start=1):
+        if not raw_entry.strip():
+            reported[row_number] = AutoAssignEntryRead(
+                row_number=row_number,
+                input=raw_entry,
+                outcome=AutoAssignOutcome.INVALID,
+                message="Entry is empty.",
+            )
+            continue
         user = _resolve_student(db, raw_entry)
-        if user is None or user.role != Role.STUDENT.value:
+        if user is None:
+            reported[row_number] = AutoAssignEntryRead(
+                row_number=row_number,
+                input=raw_entry,
+                outcome=AutoAssignOutcome.UNMATCHED,
+                message="No account matches this registration number or email.",
+            )
+            continue
+        if user.role != Role.STUDENT.value:
+            reported[row_number] = AutoAssignEntryRead(
+                row_number=row_number,
+                input=raw_entry,
+                outcome=AutoAssignOutcome.INELIGIBLE,
+                message="Matched account is not a student account.",
+            )
             continue
         if user.id in booked_student_ids:
             reported[row_number] = AutoAssignEntryRead(
@@ -128,6 +151,16 @@ def auto_assign(
                 message="Student already holds a Slot in this Evaluation Session.",
             )
             continue
+        if user.id in seen_student_ids:
+            reported[row_number] = AutoAssignEntryRead(
+                row_number=row_number,
+                input=raw_entry,
+                outcome=AutoAssignOutcome.INELIGIBLE,
+                student_id=user.id,
+                message="Duplicate entry for this student in this request.",
+            )
+            continue
+        seen_student_ids.add(user.id)
         eligible.append((row_number, raw_entry, user))
 
     free_slots = _lock_free_slots(db, session.id)
