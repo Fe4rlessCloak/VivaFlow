@@ -2,10 +2,17 @@ import random
 from datetime import datetime
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
-from app.models.session import EvaluationSession, Lane, SessionStatus, Slot, SlotStatus
+from app.models.session import (
+    EvaluationSession,
+    Lane,
+    SessionStatus,
+    Slot,
+    SlotStatus,
+)
 from app.models.user import Role, User
 from app.schemas.booking import (
     AutoAssignEntryRead,
@@ -14,7 +21,12 @@ from app.schemas.booking import (
     AutoAssignSummary,
 )
 from app.services.accounts import normalize_email, normalize_registration_number
-from app.services.bookings import mark_slot_booked
+from app.services.bookings import (
+    already_booked,
+    is_session_student_conflict,
+    mark_slot_booked,
+    slot_not_available,
+)
 
 
 def _session_not_found() -> AppError:
@@ -163,7 +175,7 @@ def auto_assign(
         seen_student_ids.add(user.id)
         eligible.append((row_number, raw_entry, user))
 
-    free_slots = _lock_free_slots(db, session.id)
+    free_slots = _lock_free_slots(db, session.id) if eligible else []
     rng.shuffle(eligible)
 
     assigned: dict[int, Slot] = {}
@@ -171,7 +183,13 @@ def auto_assign(
         mark_slot_booked(slot, user.id, now)
         assigned[row_number] = slot
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        if is_session_student_conflict(exc):
+            raise already_booked() from exc
+        raise slot_not_available() from exc
 
     for row_number, raw_entry, user in eligible:
         slot = assigned.get(row_number)

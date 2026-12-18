@@ -1,8 +1,13 @@
 import random
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+from fastapi.testclient import TestClient
 
 from app.core.randomness import get_rng
 from app.models.user import Role
 from tests.helpers import (
+    assert_error_envelope,
     auth_headers,
     login_token,
     provision_user,
@@ -711,4 +716,95 @@ def test_auto_assign_uses_injected_rng_for_deterministic_shuffle(
         students["a"]["id"]: ordered_slots[0]["id"],
         students["b"]["id"]: ordered_slots[2]["id"],
         students["c"]["id"]: ordered_slots[1]["id"],
+    }
+
+
+def test_auto_assign_validates_entry_list_shape(client, clock) -> None:
+    instructor_headers = _setup_instructor(client, clock)
+    session = _create_open_session(client, clock, instructor_headers)
+    url = _auto_assign_url(session["id"])
+
+    for payload in (
+        {},
+        {"entries": []},
+        {"entries": "FA23-BCS-A6-A"},
+        {"entries": ["FA23-BCS-A6-A"], "extra": True},
+    ):
+        response = client.post(
+            url, headers=instructor_headers, json=payload
+        )
+        assert_error_envelope(response, 422, "validation_error")
+
+
+def test_concurrent_auto_assign_and_student_booking_for_last_slot_have_one_winner(
+    client, app, clock
+) -> None:
+    instructor_headers = _setup_instructor(client, clock)
+    session = _create_open_session(
+        client,
+        clock,
+        instructor_headers,
+        start_time="2026-01-20T09:00:00Z",
+        end_time="2026-01-20T09:15:00Z",
+        slot_duration_mins=15,
+    )
+    ordered_slots = _ordered_free_slots(session)
+    assert len(ordered_slots) == 1
+    slot_id = ordered_slots[0]["id"]
+    auto_student = _register_student(client, "auto")
+    booking_student = _register_student(client, "book")
+    booking_headers = _login_student(client, "book")
+    app.dependency_overrides[get_rng] = lambda: random.Random(7)
+
+    barrier = threading.Barrier(2)
+
+    def run_auto_assign():
+        with TestClient(app) as parallel_client:
+            barrier.wait(timeout=10)
+            return parallel_client.post(
+                _auto_assign_url(session["id"]),
+                headers=instructor_headers,
+                json={"entries": [auto_student["registration_number"]]},
+            )
+
+    def run_booking():
+        with TestClient(app) as parallel_client:
+            barrier.wait(timeout=10)
+            return parallel_client.post(
+                f"/api/v1/sessions/{session['id']}/slots/{slot_id}/book",
+                headers=booking_headers,
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        auto_future = pool.submit(run_auto_assign)
+        book_future = pool.submit(run_booking)
+        auto_response = auto_future.result()
+        book_response = book_future.result()
+
+    assert auto_response.status_code == 200, auto_response.text
+    assert book_response.status_code in {200, 409}, book_response.text
+    entry = auto_response.json()["entries"][0]
+    if entry["outcome"] == "assigned":
+        assert entry["slot_id"] == slot_id
+        assert book_response.status_code == 409
+        assert_error_envelope(book_response, 409, "slot_not_available")
+        expected_student_id = auto_student["id"]
+    else:
+        assert entry["outcome"] == "overflow"
+        assert book_response.status_code == 200
+        assert book_response.json()["student_id"] == booking_student["id"]
+        expected_student_id = booking_student["id"]
+
+    owner_view = client.get(
+        f"/api/v1/sessions/{session['id']}", headers=instructor_headers
+    )
+    assert owner_view.status_code == 200
+    slots = owner_view.json()["slots"]
+    assert len(slots) == 1
+    assert slots[0]["id"] == slot_id
+    assert slots[0]["status"] == "waiting"
+    assert slots[0]["student_id"] == expected_student_id
+    assert expected_student_id in {
+        auto_student["id"],
+        booking_student["id"],
     }
