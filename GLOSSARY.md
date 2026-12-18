@@ -18,6 +18,14 @@ _Avoid_: Sub-queue, Track, Stream
 A reserved turn in a Lane for one student at a scheduled start time, moving through states from Waiting to Completed or No-Show.
 _Avoid_: Booking, Appointment, Queue entry
 
+**Auto-assign**:
+A staff-triggered action that randomly assigns a supplied list of students to open Slots across a session's Lanes without moving existing bookings.
+_Avoid_: Enrollment, Roster import
+
+**Break**:
+A scheduled gap or live pause in a Lane during which no new viva starts; it absorbs overruns and pushes downstream Estimated Starts later, and a live Break may be ended early.
+_Avoid_: Buffer, Pause
+
 **Check-in**:
 A student's timestamped confirmation that they are present for their Slot.
 
@@ -48,6 +56,14 @@ _Avoid_: Late arrival
 
 **Late Penalty**:
 The tiered percentage deduction applied to an Evaluation's weighted total for a Late Submission, never reducing the score below zero.
+
+**Submission Import**:
+A staff-uploaded CSV mapping student registration numbers to external submission timestamps for an Evaluation Session.
+_Avoid_: Portal sync, Upload
+
+**TA Consistency View**:
+An instructor analytics view comparing each Teaching Assistant's average awarded percentage per Rubric Criterion and overall final score against the session mean.
+_Avoid_: Fairness score, Bias detector
 
 ### Queue edge cases
 

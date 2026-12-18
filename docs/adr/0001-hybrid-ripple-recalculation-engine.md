@@ -2,7 +2,7 @@
 
 Status: accepted
 
-Each Lane recalculates downstream Estimated Starts with one deterministic, parameter-configured engine: students who have not checked in keep their booked start as a floor, scheduled buffer gaps absorb small drift, checked-in students may be pulled forward when the lane is free, and a first no-show is re-queued three positions back once before becoming terminal. This balances predictability (nobody is promised earlier than booked unless already present) with live overrun absorption, without maintaining three separate policy engines. Explored interactively on branch `prototype/ripple-policy` (`prototype/ripple-policy.html`, commit 22f9d4a).
+Each Lane recalculates downstream Estimated Starts with one deterministic, parameter-configured engine: students who have not checked in keep their booked start as a floor, scheduled breaks absorb small drift, checked-in students may be pulled forward when the lane is free, a live break blocks new starts until it ends, and a first no-show is re-queued three positions back once before becoming terminal. This balances predictability (nobody is promised earlier than booked unless already present) with live overrun absorption, without maintaining three separate policy engines. Explored interactively on branch `prototype/ripple-policy` (`prototype/ripple-policy.html`, commit 22f9d4a).
 
 ## Considered Options
 
