@@ -580,3 +580,176 @@ def test_lane_creation_rejects_non_ta_and_unowned_session(
         json={"ta_id": ta},
     )
     assert_error_envelope(unowned, 404, "session_not_found")
+
+
+def _create_lane(client, headers, session_id, clock, suffix: str) -> dict:
+    ta_id = _provision_ta(clock, suffix)
+    response = client.post(
+        f"/api/v1/sessions/{session_id}/lanes",
+        headers=headers,
+        json={"ta_id": ta_id},
+    )
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def test_lane_scheduled_breaks_after_slot_and_clock_window_crud_in_draft(
+    client, clock, instructor_headers
+) -> None:
+    session = _create_session(client, instructor_headers)
+    session_id = session["id"]
+    lane = _create_lane(client, instructor_headers, session_id, clock, "breaks")
+    lane_id = lane["id"]
+
+    after_slot = client.post(
+        f"/api/v1/sessions/{session_id}/lanes/{lane_id}/breaks",
+        headers=instructor_headers,
+        json={"after_slot_number": 4},
+    )
+    assert after_slot.status_code == 201, after_slot.text
+    assert after_slot.json()["break_type"] == "scheduled"
+    assert after_slot.json()["after_slot_number"] == 4
+    assert after_slot.json()["starts_at"] is None
+    assert after_slot.json()["ends_at"] is None
+
+    clock_window = client.post(
+        f"/api/v1/sessions/{session_id}/lanes/{lane_id}/breaks",
+        headers=instructor_headers,
+        json={
+            "starts_at": "2026-01-20T10:00:00Z",
+            "ends_at": "2026-01-20T10:30:00Z",
+        },
+    )
+    assert clock_window.status_code == 201, clock_window.text
+    assert clock_window.json()["after_slot_number"] is None
+    assert clock_window.json()["starts_at"] == "2026-01-20T10:00:00Z"
+    assert clock_window.json()["ends_at"] == "2026-01-20T10:30:00Z"
+
+    third = client.post(
+        f"/api/v1/sessions/{session_id}/lanes/{lane_id}/breaks",
+        headers=instructor_headers,
+        json={"after_slot_number": 1},
+    )
+    assert_error_envelope(third, 409, "break_limit_exceeded")
+
+    detail = client.get(f"/api/v1/sessions/{session_id}", headers=instructor_headers)
+    assert len(detail.json()["lanes"][0]["breaks"]) == 2
+
+    edited = client.patch(
+        f"/api/v1/sessions/{session_id}/lanes/{lane_id}/breaks/{after_slot.json()['id']}",
+        headers=instructor_headers,
+        json={"after_slot_number": 5},
+    )
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["after_slot_number"] == 5
+
+    switched = client.patch(
+        f"/api/v1/sessions/{session_id}/lanes/{lane_id}/breaks/{after_slot.json()['id']}",
+        headers=instructor_headers,
+        json={
+            "starts_at": "2026-01-20T11:00:00Z",
+            "ends_at": "2026-01-20T11:15:00Z",
+        },
+    )
+    assert switched.status_code == 200, switched.text
+    assert switched.json()["after_slot_number"] is None
+    assert switched.json()["starts_at"] == "2026-01-20T11:00:00Z"
+
+    removed = client.delete(
+        f"/api/v1/sessions/{session_id}/lanes/{lane_id}/breaks/{clock_window.json()['id']}",
+        headers=instructor_headers,
+    )
+    assert removed.status_code == 204
+    detail = client.get(f"/api/v1/sessions/{session_id}", headers=instructor_headers)
+    assert [item["id"] for item in detail.json()["lanes"][0]["breaks"]] == [
+        after_slot.json()["id"]
+    ]
+
+    missing = client.delete(
+        f"/api/v1/sessions/{session_id}/lanes/{lane_id}/breaks/9999",
+        headers=instructor_headers,
+    )
+    assert_error_envelope(missing, 404, "break_not_found")
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"after_slot_number": 13},
+        {"after_slot_number": 0},
+        {"after_slot_number": -1},
+        {"starts_at": "2026-01-20T08:30:00Z", "ends_at": "2026-01-20T09:30:00Z"},
+        {"starts_at": "2026-01-20T11:45:00Z", "ends_at": "2026-01-20T12:15:00Z"},
+        {"starts_at": "2026-01-20T10:30:00Z", "ends_at": "2026-01-20T10:00:00Z"},
+        {"starts_at": "2026-01-20T10:00:00Z"},
+        {"ends_at": "2026-01-20T10:00:00Z"},
+        {
+            "after_slot_number": 2,
+            "starts_at": "2026-01-20T10:00:00Z",
+            "ends_at": "2026-01-20T10:30:00Z",
+        },
+        {},
+        {"starts_at": "2026-01-20T10:00:00", "ends_at": "2026-01-20T10:30:00"},
+    ],
+)
+def test_scheduled_break_validation_against_session_window(
+    client, clock, instructor_headers, payload
+) -> None:
+    session = _create_session(client, instructor_headers)
+    lane = _create_lane(
+        client, instructor_headers, session["id"], clock, "breakval"
+    )
+    response = client.post(
+        f"/api/v1/sessions/{session['id']}/lanes/{lane['id']}/breaks",
+        headers=instructor_headers,
+        json=payload,
+    )
+    assert_error_envelope(response, 422, "validation_error")
+
+
+def test_session_schedule_update_revalidates_existing_scheduled_breaks(
+    client, clock, instructor_headers
+) -> None:
+    session = _create_session(client, instructor_headers)
+    session_id = session["id"]
+    lane = _create_lane(client, instructor_headers, session_id, clock, "revalidate")
+
+    client.post(
+        f"/api/v1/sessions/{session_id}/lanes/{lane['id']}/breaks",
+        headers=instructor_headers,
+        json={"after_slot_number": 10},
+    )
+    client.post(
+        f"/api/v1/sessions/{session_id}/lanes/{lane['id']}/breaks",
+        headers=instructor_headers,
+        json={
+            "starts_at": "2026-01-20T10:00:00Z",
+            "ends_at": "2026-01-20T10:30:00Z",
+        },
+    )
+
+    too_long_duration = client.patch(
+        f"/api/v1/sessions/{session_id}",
+        headers=instructor_headers,
+        json={"slot_duration_mins": 20},
+    )
+    assert_error_envelope(too_long_duration, 422, "validation_error")
+
+    window_moved = client.patch(
+        f"/api/v1/sessions/{session_id}",
+        headers=instructor_headers,
+        json={"start_time": "2026-01-20T10:15:00Z"},
+    )
+    assert_error_envelope(window_moved, 422, "validation_error")
+
+    unchanged = client.get(f"/api/v1/sessions/{session_id}", headers=instructor_headers)
+    assert unchanged.json()["slot_duration_mins"] == 15
+    assert unchanged.json()["start_time"] == "2026-01-20T09:00:00Z"
+
+    other_headers = _login_second_instructor(client, clock)
+    unowned = client.post(
+        f"/api/v1/sessions/{session_id}/lanes/{lane['id']}/breaks",
+        headers=other_headers,
+        json={"after_slot_number": 2},
+    )
+    assert_error_envelope(unowned, 404, "session_not_found")
