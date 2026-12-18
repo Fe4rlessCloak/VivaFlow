@@ -65,7 +65,7 @@ def _get_session_slot(
     return slot
 
 
-def _mark_booked(slot: Slot, student_id: int, now: datetime) -> None:
+def mark_slot_booked(slot: Slot, student_id: int, now: datetime) -> None:
     slot.student_id = student_id
     slot.status = SlotStatus.WAITING.value
     slot.requeue_count = 0
@@ -89,7 +89,7 @@ def _mark_open(slot: Slot, now: datetime) -> None:
     slot.updated_at = now
 
 
-def _is_session_student_conflict(exc: IntegrityError) -> bool:
+def is_session_student_conflict(exc: IntegrityError) -> bool:
     orig = getattr(exc, "orig", None)
     diag = getattr(orig, "diag", None)
     constraint_name = getattr(diag, "constraint_name", None)
@@ -122,12 +122,12 @@ def book_slot(
     if existing_booking is not None:
         raise already_booked()
 
-    _mark_booked(slot, student.id, now)
+    mark_slot_booked(slot, student.id, now)
     try:
         db.commit()
     except IntegrityError as exc:
         db.rollback()
-        if _is_session_student_conflict(exc):
+        if is_session_student_conflict(exc):
             raise already_booked() from exc
         raise slot_not_available() from exc
     db.refresh(slot)
@@ -212,12 +212,12 @@ def assign_slot(
         _mark_open(existing_booking, now)
         db.flush()
 
-    _mark_booked(slot, student.id, now)
+    mark_slot_booked(slot, student.id, now)
     try:
         db.commit()
     except IntegrityError as exc:
         db.rollback()
-        if _is_session_student_conflict(exc):
+        if is_session_student_conflict(exc):
             raise already_booked() from exc
         raise slot_not_available() from exc
     db.refresh(slot)
