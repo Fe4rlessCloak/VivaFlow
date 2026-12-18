@@ -3,6 +3,9 @@ from __future__ import annotations
 from datetime import datetime
 from decimal import Decimal
 
+from enum import Enum
+from typing import Any
+
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
@@ -11,14 +14,27 @@ from sqlalchemy import (
     Index,
     Integer,
     Numeric,
+    String,
     Text,
     UniqueConstraint,
     text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
 from app.models.mixins import TimestampMixin
+
+
+class ScoreAuditField(str, Enum):
+    CRITERION_SCORE = "criterion_score"
+    FEEDBACK_NOTES = "feedback_notes"
+    PENALTY_PERCENT = "penalty_percent"
+    RAW_WEIGHTED_SCORE = "raw_weighted_score"
+    FINAL_SCORE = "final_score"
+
+
+SCORE_AUDIT_FIELD_VALUES = tuple(field.value for field in ScoreAuditField)
 
 
 class Evaluation(TimestampMixin, Base):
@@ -74,6 +90,12 @@ class Evaluation(TimestampMixin, Base):
         default=False,
         server_default=text("false"),
     )
+    penalty_overridden: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+    )
     final_score: Mapped[Decimal | None] = mapped_column(
         Numeric(8, 2), nullable=True
     )
@@ -119,4 +141,53 @@ class CriterionScore(TimestampMixin, Base):
 
     evaluation: Mapped[Evaluation] = relationship(
         back_populates="criterion_scores"
+    )
+
+
+class ScoreAuditLog(Base):
+    """Append-only audit record of a post-finalization Evaluation change.
+
+    There is intentionally no ``updated_at`` column and no API route to
+    update or delete rows.
+    """
+
+    __tablename__ = "score_audit_logs"
+    __table_args__ = (
+        CheckConstraint(
+            "field IN ("
+            + ", ".join(
+                f"'{value}'" for value in SCORE_AUDIT_FIELD_VALUES
+            )
+            + ")",
+            name="ck_score_audit_logs_field",
+        ),
+        Index(
+            "ix_score_audit_logs_evaluation_id_changed_at",
+            "evaluation_id",
+            "changed_at",
+        ),
+        Index("ix_score_audit_logs_changed_by_id", "changed_by_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    evaluation_id: Mapped[int] = mapped_column(
+        ForeignKey("evaluations.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    changed_by_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    field: Mapped[str] = mapped_column(String(32), nullable=False)
+    criterion_id: Mapped[int | None] = mapped_column(
+        ForeignKey("rubric_criteria.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    previous_value: Mapped[Any | None] = mapped_column(
+        JSONB, nullable=True
+    )
+    new_value: Mapped[Any | None] = mapped_column(JSONB, nullable=True)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    changed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
     )
