@@ -1,3 +1,4 @@
+from app.models.evaluation import CriterionScore, Evaluation
 from app.models.mixins import TimestampMixin
 from app.models.queue import QueueEvent, QueueEventType
 from app.models.session import (
@@ -15,6 +16,8 @@ from app.models.user import Role, User
 
 __all__ = [
     "BreakType",
+    "CriterionScore",
+    "Evaluation",
     "EvaluationSession",
     "Lane",
     "LaneBreak",
