@@ -1049,7 +1049,12 @@ def test_student_sees_only_open_sessions_bookable_info(
     assert body["id"] == open_id
     assert body["status"] == "open"
     assert body["lanes"] == [
-        {"id": open_lane["id"], "lane_order": open_lane["lane_order"]}
+        {
+            "id": open_lane["id"],
+            "lane_order": open_lane["lane_order"],
+            "ta_id": open_lane["ta_id"],
+            "ta_full_name": "TA visible",
+        }
     ]
     assert body["slots"]
     assert all(

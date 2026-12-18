@@ -1,0 +1,181 @@
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+
+import pytest
+
+from app.db.session import engine
+from app.models.user import Role
+from tests.helpers import (
+    assert_error_envelope,
+    auth_headers,
+    login_token,
+    provision_user,
+    register_student,
+    session_payload,
+)
+
+
+def _setup_instructor(client, clock) -> dict[str, str]:
+    provision_user(
+        now=clock.now(),
+        role=Role.INSTRUCTOR,
+        full_name="Dr Sara Ahmed",
+        registration_number="STAFF-INS-B5",
+        email="sara.b5@vivaflow.dev",
+        password="instructor-pass",
+    )
+    token = login_token(client, "sara.b5@vivaflow.dev", "instructor-pass")
+    return auth_headers(token)
+
+
+def _second_instructor_headers(client, clock) -> dict[str, str]:
+    provision_user(
+        now=clock.now(),
+        role=Role.INSTRUCTOR,
+        full_name="Dr Imran Malik",
+        registration_number="STAFF-INS-B5-OTHER",
+        email="imran.b5@vivaflow.dev",
+        password="other-instructor-pass",
+    )
+    token = login_token(
+        client, "imran.b5@vivaflow.dev", "other-instructor-pass"
+    )
+    return auth_headers(token)
+
+
+def _provision_ta(clock, suffix: str) -> int:
+    return provision_user(
+        now=clock.now(),
+        role=Role.TA,
+        full_name=f"TA {suffix}",
+        registration_number=f"STAFF-TA-B5-{suffix.upper()}",
+        email=f"ta.{suffix}.b5@vivaflow.dev",
+        password="ta-password-123",
+    )
+
+
+def _ta_headers(client, suffix: str) -> dict[str, str]:
+    token = login_token(
+        client, f"ta.{suffix}.b5@vivaflow.dev", "ta-password-123"
+    )
+    return auth_headers(token)
+
+
+def _register_and_login_student(
+    client, suffix: str
+) -> tuple[dict, dict[str, str]]:
+    email = f"student.{suffix}.b5@vivaflow.dev"
+    user = register_student(
+        client,
+        full_name=f"Student {suffix}",
+        registration_number=f"FA23-BCS-B5-{suffix.upper()}",
+        email=email,
+    )
+    token = login_token(client, email, "correct-horse-battery")
+    return user, auth_headers(token)
+
+
+def _create_open_session(
+    client,
+    clock,
+    instructor_headers,
+    *,
+    ta_suffixes: tuple[str, ...] = ("one",),
+    **session_overrides,
+) -> dict:
+    payload = session_payload()
+    payload["submission_deadline"] = "2026-01-19T23:59:00Z"
+    payload.update(session_overrides)
+    created = client.post(
+        "/api/v1/sessions", headers=instructor_headers, json=payload
+    )
+    assert created.status_code == 201, created.text
+    session_id = created.json()["id"]
+    criterion = client.post(
+        f"/api/v1/sessions/{session_id}/rubric-criteria",
+        headers=instructor_headers,
+        json={"title": "Viva", "max_score": 10, "weight_percent": 100},
+    )
+    assert criterion.status_code == 201, criterion.text
+    lanes = []
+    ta_ids = []
+    for suffix in ta_suffixes:
+        ta_id = _provision_ta(clock, suffix)
+        lane = client.post(
+            f"/api/v1/sessions/{session_id}/lanes",
+            headers=instructor_headers,
+            json={"ta_id": ta_id},
+        )
+        assert lane.status_code == 201, lane.text
+        lanes.append(lane.json())
+        ta_ids.append(ta_id)
+    published = client.post(
+        f"/api/v1/sessions/{session_id}/publish",
+        headers=instructor_headers,
+    )
+    assert published.status_code == 200, published.text
+    return {
+        "id": session_id,
+        "lanes": lanes,
+        "ta_ids": ta_ids,
+        "slots": published.json()["slots"],
+    }
+
+
+def _free_slot_ids(client, student_headers, session_id: int) -> list[int]:
+    detail = client.get(
+        f"/api/v1/sessions/{session_id}", headers=student_headers
+    )
+    assert detail.status_code == 200, detail.text
+    return [slot["id"] for slot in detail.json()["slots"]]
+
+
+def test_student_browses_open_sessions_with_free_slots_and_lane_ta_identity(
+    client, clock
+) -> None:
+    instructor_headers = _setup_instructor(client, clock)
+    session = _create_open_session(
+        client,
+        clock,
+        instructor_headers,
+        ta_suffixes=("one", "two"),
+    )
+    _, student_headers = _register_and_login_student(client, "browse")
+
+    listed = client.get("/api/v1/sessions", headers=student_headers)
+    assert listed.status_code == 200, listed.text
+    assert [item["id"] for item in listed.json()] == [session["id"]]
+    body = listed.json()[0]
+    assert body["status"] == "open"
+    assert body["lanes"] == [
+        {
+            "id": session["lanes"][0]["id"],
+            "lane_order": 1,
+            "ta_id": session["ta_ids"][0],
+            "ta_full_name": "TA one",
+        },
+        {
+            "id": session["lanes"][1]["id"],
+            "lane_order": 2,
+            "ta_id": session["ta_ids"][1],
+            "ta_full_name": "TA two",
+        },
+    ]
+    assert len(body["slots"]) == len(session["slots"]) == 24
+    assert {
+        slot["lane_id"] for slot in body["slots"]
+    } == {lane["id"] for lane in session["lanes"]}
+    assert all(slot["status"] == "open" for slot in body["slots"])
+    lane_one_starts = sorted(
+        slot["scheduled_start"]
+        for slot in body["slots"]
+        if slot["lane_id"] == session["lanes"][0]["id"]
+    )
+    assert lane_one_starts[0] == "2026-01-20T09:00:00Z"
+    assert lane_one_starts[-1] == "2026-01-20T11:45:00Z"
+
+    detail = client.get(
+        f"/api/v1/sessions/{session['id']}", headers=student_headers
+    )
+    assert detail.status_code == 200, detail.text
+    assert detail.json() == body

@@ -829,7 +829,12 @@ def _public_session_read(session: EvaluationSession) -> PublicSessionRead:
         status=SessionStatus(session.status),
         timezone=session.timezone,
         lanes=[
-            PublicLaneRead(id=lane.id, lane_order=lane.lane_order)
+            PublicLaneRead(
+                id=lane.id,
+                lane_order=lane.lane_order,
+                ta_id=lane.ta_id,
+                ta_full_name=lane.ta.full_name,
+            )
             for lane in session.lanes
         ],
         slots=[
