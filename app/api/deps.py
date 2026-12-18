@@ -1,3 +1,4 @@
+import random
 from collections.abc import Callable
 from datetime import datetime
 from typing import Annotated
@@ -8,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.core.clock import get_now
 from app.core.errors import AppError
+from app.core.randomness import get_rng
 from app.core.security import (
     InvalidTokenError,
     TokenExpiredError,
@@ -20,6 +22,7 @@ bearer_scheme = HTTPBearer(auto_error=False)
 
 DbSession = Annotated[Session, Depends(get_db)]
 Now = Annotated[datetime, Depends(get_now)]
+Rng = Annotated[random.Random, Depends(get_rng)]
 
 
 def _unauthorized(code: str, message: str) -> AppError:
@@ -87,8 +90,10 @@ __all__ = [
     "CurrentUser",
     "DbSession",
     "Now",
+    "Rng",
     "bearer_scheme",
     "get_current_user",
     "get_db",
+    "get_rng",
     "require_roles",
 ]
