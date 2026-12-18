@@ -1,0 +1,370 @@
+# VivaFlow — Viva Notes
+
+A living plain-language guide to **what we are building, why we chose it, and how it works** — written for the final viva.
+
+Related documents:
+- Proposal: `docs/proposal/CSC336_ProjectProposal_TeamXX_VivaFlow.pdf`
+- Shared vocabulary: `GLOSSARY.md`
+- Decision records: `docs/adr/0001`–`0003`
+- Build spec and tickets: GitHub Issue #1 and its sub-issues #2–#14
+
+> Keep this file updated when a decision changes. See "How to maintain these notes" at the end.
+
+---
+
+## 1. The 60-second pitch
+
+Lab vivas today run from spreadsheets and sign-up sheets. When one viva runs long or someone does not show up, every student behind them is left guessing when their turn will be, TAs grade against inconsistent rubrics, and late-submission deductions are applied by hand.
+
+**VivaFlow** is a web app that runs the whole lab evaluation live:
+
+- **Instructors** create an Evaluation Session: the time window, how long each viva takes, where the breaks are, the weighted rubric (must total 100%), the submission deadline, and late-penalty rules.
+- **Students** book a Slot (or an instructor/TA assigns one), check in when they arrive, and watch their live position and estimated start time (ETA).
+- **TAs and instructors** move students through the queue (`waiting → checked in → in progress → completed`, or `no-show`), score them against the rubric, and the system computes the weighted total and any late penalty automatically.
+- Whenever a viva runs over, finishes early, gets a break, or becomes a no-show, a **ripple engine** recalculates the ETAs of everyone waiting behind it.
+- Instructors get live analytics, a per-TA consistency view, an audit trail, and CSV grade export.
+
+**Team split:** Abdullah builds the backend (FastAPI + PostgreSQL, auth, queue engine, scoring, tests). Hashaam builds the frontend (React + Tailwind portals). Both review the schema and API contract.
+
+---
+
+## 2. Who uses it
+
+| Role | What they do |
+|---|---|
+| **Student** | Registers, books one Slot in an open session, checks in when present, watches their own position/ETA, and sees only their own finalized score breakdown. |
+| **TA (Teaching Assistant)** | Runs their own Lane: starts and completes vivas, scores with the rubric, posts breaks, handles no-shows. |
+| **Instructor** | Owns sessions: configures and publishes them, assigns TAs, starts/completes the session, fixes finalized scores with a reason, reviews analytics and exports grades. |
+| **System** | Performs automatic work: generates Slots, recalculates ETAs, sweeps overdue no-shows, computes penalties. |
+
+No Admin / Course Coordinator role in v1 — the proposal contradicted itself on this, so we kept the three roles that match the functional requirements, schema, and 12-week plan. Staff accounts come from a seed script. Admin can be added later.
+
+---
+
+## 3. How a session runs (end-to-end)
+
+1. **Instructor drafts a session** (`draft`): window, Slot length, queue settings (grace window, re-queue window), submission deadline, penalty tiers, rubric criteria, TAs (each gets a Lane), scheduled breaks.
+2. **Instructor publishes** (`open`): backend validates everything (weights sum to 100%, at least one TA, valid tiers, window fits a Slot) and generates Slots per Lane. The config is now **frozen**.
+3. **Students book**: a student self-books one free Slot, cancels/rebooks before the session starts, or an instructor/TA runs **Auto-assign** with a supplied list of students.
+4. **Instructor starts the session** (`active`).
+5. **During the session**:
+   - Students check in.
+   - A TA starts the next checked-in student in their Lane and completes the viva; scores are entered against the rubric and the Evaluation is finalized.
+   - If a TA needs a pause, they post a live Break ("Break for 10 minutes").
+   - If a student does not check in within the grace window after their booked start, they are automatically marked no-show: first time they get one re-queue (3 positions back); second time is terminal.
+   - After every transition, ETAs for waiting students are recalculated.
+   - Staff can upload a **Submission Import CSV** (reg no + external submission time) so late penalties are computed automatically.
+6. **Instructor completes the session** (`completed`): only allowed when no booked Slot is still waiting/checked-in/in-progress and no viva is running. Then analytics, the TA consistency view, and the CSV grade export are read-only.
+
+---
+
+## 4. Web tech stack and why
+
+| Layer | Technology | Why we picked it |
+|---|---|---|
+| **Frontend** (Hashaam) | React.js + Vite, Tailwind CSS, React Router, Fetch API | Component structure fits three separate portals (Student, TA, Instructor). Vite gives a fast dev setup. Tailwind makes responsive layouts quick — students check the queue on phones, staff grade on desktops. Fetch handles REST polling with no extra library. |
+| **Backend** (Abdullah) | Python 3.11+, FastAPI, Pydantic v2, Uvicorn | FastAPI is explicitly in the course stack, gives typed validation through Pydantic, and produces automatic OpenAPI/Swagger docs — useful as the contract for the frontend and for demonstrating endpoints in the viva. |
+| **Database** | PostgreSQL, SQLAlchemy 2.0 (synchronous), Alembic | Relational data with strict rules: bookings, queues, rubric scores, audit logs. PostgreSQL gives ACID transactions and row locking to stop double-booking. SQLAlchemy models map to Python; Alembic versions schema changes. |
+| **Auth / Security** | JWT access token (HS256), bcrypt, FastAPI role dependencies | Stateless login fits the REST API; bcrypt hashes passwords; role checks are central dependencies so every route enforces who may call it. |
+| **Testing** | pytest + HTTP client against real PostgreSQL, injectable clock | Tests drive the real HTTP API, so they check behaviour users see. The injected clock lets tests jump past grace windows, breaks, and deadlines without sleeping. |
+| **Tools** | Git/GitHub, Swagger/Postman, GitHub Issues | Version control, API verification, and issue tracking with blocking links. |
+
+---
+
+## 5. Architecture (how the pieces fit)
+
+The backend is **one FastAPI application** — not microservices — with clear layers:
+
+```
+React frontends (Student / TA / Instructor)
+        │   REST JSON over /api/v1
+        │   polls live queue every 5–10 seconds
+        ▼
+┌──────────────────────────────────────────────────────────┐
+│ FastAPI app                                              │
+│                                                          │
+│  Auth + RBAC dependencies   (who are you? may you?)     │
+│        ▼                                                 │
+│  Routes / API endpoints                                  │
+│   auth · sessions · lanes/slots · booking · queue ·      │
+│   evaluations · submission import · analytics · export   │
+│        ▼                                                 │
+│  Domain services (the business rules)                    │
+│   • Slot generator          • Hybrid ripple engine       │
+│   • No-show sweep / re-queue• Scoring + late penalty     │
+│   • Auto-assign             • Analytics + CSV            │
+│        ▼                                                 │
+│  SQLAlchemy 2.0  →  PostgreSQL (Alembic migrations)      │
+└──────────────────────────────────────────────────────────┘
+```
+
+Key architectural facts:
+
+- **REST only, no WebSockets.** The browser polls every 5–10 seconds. This is stateless, survives flaky campus Wi-Fi, and is simpler to test and defend. Cost: up to ~5–10 seconds of delay before a student sees an update.
+- **No background worker or cron.** Overdue no-shows are handled by a **lazy sweep** on the next queue API request, using a single injectable clock. That keeps behaviour deterministic and testable.
+- **One database, transactions for anything that can race.** Booking the last Slot and conflicting queue/evaluation changes use row locks and unique constraints.
+- **Role-scoped access everywhere.** Students see only their own data; TAs only their assigned Lanes; instructors only sessions they own.
+- **Append-only history.** Queue Events and Score Audit Logs are records of what happened; they are never updated or deleted through the API.
+
+---
+
+## 6. Data model at a glance
+
+Main tables/entities (final names will match the implementation):
+
+| Entity | What it holds |
+|---|---|
+| **User** | full name, reg no, email, password hash, role (`student`, `ta`, `instructor`) |
+| **Evaluation Session** | instructor owner, title, course code, start/end window, Slot duration, queue settings, submission deadline, late-penalty tiers, status, timezone |
+| **Rubric Criterion** | session, title, max score, weight %, display order (weights must total 100%) |
+| **Lane** | one per assigned TA in a session (parallel queues) |
+| **Break** | scheduled breaks per Lane, plus live breaks posted during the session |
+| **Slot** | lane, student (or empty), position/number, booked start, live ETA, check-in time, submission time, actual start/end, status, requeue count |
+| **Evaluation** | 1:1 with a Slot: evaluator, raw weighted score, penalty %, final score, feedback notes, finalized time |
+| **Criterion Score** | awarded score for one criterion on one Evaluation |
+| **Submission Import** | uploaded CSV metadata + row-level outcomes |
+| **Queue Event** | every queue change (check-in, start, complete, no-show, re-queue, override, break) with actor + timestamp |
+| **Score Audit Log** | every post-finalization score/penalty edit with old value, new value, actor, reason, timestamp |
+
+Additions compared with the original proposal: `Lane`, `Break`, `end_time`, `submission_deadline`, `requeue_count`, and explicit import records. These came out of the design grilling.
+
+---
+
+## 7. Key decisions and why
+
+### 7.1 Multi-TA parallel Lanes (ADR-0002)
+
+A session can have multiple TAs evaluating at the same time. Each TA owns a Lane — their own ordered queue of students. Ripple recalculation only shifts students in the same Lane.
+
+**Why:** the proposal lists "multi-TA parallel queues" as a real edge case and asks for per-TA analytics. Retrofitting Lanes after the queue and ripple engine exist would mean reworking the schema and core algorithm. A single-TA session is simply one Lane.
+
+**Cost:** every queue query and ETA calculation must be Lane-scoped.
+
+### 7.2 Hybrid ripple engine (ADR-0001)
+
+When something changes in a Lane, the backend simulates forward in order and computes each waiting student's new ETA:
+
+- A student who has **not checked in** keeps their booked start as a **floor** — we never promise them earlier than their booking.
+- A student who **has checked in** is present and can be **pulled forward** if the Lane is free.
+- **Scheduled breaks** are real gaps in the booked grid, so a small overrun can vanish into the break.
+- **Live breaks** block new starts and push waiting ETAs to at least the break's end.
+- Completed vivas use **actual** end times; an in-progress viva projects from its actual start plus the Slot duration.
+- Open slots only start when the student is next (earlier absent students must be handled first).
+
+**Why:** We built a clickable prototype comparing three candidate rules:
+- **A — Strict FIFO shift:** every overrun shifts everyone behind it equally. Predictable in a "domino" sense, but ignores booked times and pulls everyone earlier when a viva ends early.
+- **B — Fixed slots + buffers:** booked time is always a hard floor. Predictable, but never uses free time when a present student is waiting.
+- **C — Hybrid (chosen):** combines B's booked-time safety with useful flexibility for present students and live breaks.
+
+One deterministic engine is easier to test and defend than three switchable algorithms. The alternatives are recorded in ADR-0001 and the `prototype/ripple-policy` branch.
+
+**Cost:** more rules than a naive chain, so the projection must be carefully tested (overrun, early finish, absorption, pull-forward, breaks).
+
+### 7.3 Scheduled breaks and live breaks
+
+Each Lane can have 0–2 **scheduled breaks** set at draft time (after Slot #K or a clock window), slotted into its booked grid. During an active session a TA/instructor can also post a **live break** ("Break for 10 minutes").
+
+A live break waits for the current viva to finish (or starts immediately if the Lane is idle); it blocks new starts and pushes downstream ETAs. Ending it early pulls ETAs back.
+
+**Why:** TAs take breaks at their own pace. A scheduled break acts as natural slack for the ripple engine; a live break handles real-time interruptions without needing a separate "pause" feature. Finishing the current viva before the break avoids a half-paused viva state.
+
+**Cost:** live breaks add one more time interval the ETA projection must respect.
+
+### 7.4 No-show sweep is lazy, not a cron job (ADR-0003)
+
+A waiting student becomes a no-show automatically once `scheduled start + grace` (default 5 minutes) has passed without check-in. The sweep runs at the start of the next queue-related API request (a student polling or a TA opening the Lane), inside the same transaction.
+
+**Why:** no background scheduler to build, monitor, or defend. ETAs stay truthful as soon as anyone polls. The rule uses the injected clock, so tests can jump past the grace window exactly.
+
+**Cost:** a "read" request can change state. That is deliberate, not an accident — ADR-0003 explains why — and all changes are recorded as Queue Events with the system actor.
+
+### 7.5 One bounded second chance for no-shows
+
+A first no-show re-queues the student **3 positions back** in the same Lane (only if it fits before session end); a second no-show is terminal. TAs/instructors can override manually (mark no-show, re-queue, reinstate) with a reason.
+
+**Why:** It is deterministic, fair, and testable. Removing the student immediately is harsh; endless re-queueing starves everyone behind them. "One bounded re-queue" is the middle ground, matching the proposal's rolling-window language.
+
+### 7.6 Only checked-in students can be started — and can be started early
+
+A TA can start a viva only if the student is next in the Lane and has checked in. If the Lane is running ahead and the student is already present, they can be started before their booked time. If they are absent, the TA cannot start them (they are handled by the no-show rule).
+
+**Why:** It prevents "starting" someone who is not there, while still rewarding punctuality and keeping the lab moving when the queue runs ahead.
+
+### 7.7 One Evaluation per Slot
+
+Each Slot produces exactly one Evaluation by its assigned TA (or the owning instructor). Analytics compare averages across TAs; there is no double-marking or averaging of multiple evaluators.
+
+**Why:** simple, matches the proposed schema (1:1), and keeps the scoring screen and audit trail clean. The "TA Consistency View" instead compares each TA's average per criterion with the session mean — a signal, not an accusation.
+
+### 7.8 Late arrival is not late submission
+
+Two separate concerns:
+
+- **Late arrival / no-show** affects the **queue** only: check-in after the grace window or a missed Slot triggers the no-show/re-queue handling. No marks are deducted for arriving late.
+- **Late submission** affects **marks**: a student's external submission time is compared with the session's **submission deadline**, and a tiered percentage penalty is applied to the weighted score.
+
+**Why:** the proposal's "late penalty" wording mixed two different problems. Separating them makes each rule clear and avoids punishing a student's grade for a queue delay.
+
+### 7.9 Submission timestamps come from a staff CSV upload
+
+Instructors or assigned TAs upload a simple CSV: `reg_no, submitted_at`. The backend matches rows to Slots, stores the submission time, reports unmatched/invalid rows, and computes the penalty when the Evaluation is finalized. Missing timestamp means no penalty.
+
+**Why:** VivaFlow is a course project, not a production integration with Teams or the COMSATS portal. Student-entered timestamps could be dishonest; portal integrations are out of scope. CRs/TAs already have the submission data, so one CSV upload automates it with minimal complexity.
+
+**Cost:** timestamps must be formatted correctly and interpreted in the session's timezone; the per-row report makes failures visible. Already-finalized rows are flagged rather than silently changed.
+
+### 7.10 Session config freezes at publish
+
+Session states: `draft → open → active → completed`, moved manually by the owning instructor.
+
+- `draft`: everything editable.
+- `open`: published for booking; schedule, Lanes/TAs, breaks, rubric, penalty tiers, and deadline are **frozen**.
+- `active`: live queue and scoring; no booking changes.
+- `completed`: read-only analytics and export.
+
+**Why:** once students have booked Slots, changing the slot length, breaks, or rubric would invalidate their expectations and corrupt scores already being entered. Freezing at publish gives a clean, defensible rule.
+
+### 7.11 Completion is guarded
+
+A session cannot move to `completed` while any **booked** Slot is still waiting, checked in, or in progress, or a viva is running. Unbooked open Slots do not block completion.
+
+**Why:** prevents silently dropping students and keeps analytics and the CSV export complete. Unbooked Slots are just unused capacity, so they should not hold the session hostage.
+
+### 7.12 Booking is transaction-safe
+
+Students self-book one Slot per session and may cancel/rebook before the session goes active. Instructors can manually assign/reassign while open. Concurrent attempts on the last free Slot are resolved with a database row lock plus a unique constraint, so exactly one wins.
+
+**Why:** double-booking is the classic race condition in this domain; a database guarantee is far stronger than client-side checks.
+
+### 7.13 Auto-assign works from a supplied list
+
+Instructors or assigned TAs can submit a list of student registration numbers/emails; the backend validates they are real student accounts not already booked, shuffles them randomly, and fills free Slots across the session's Lanes. Existing bookings are never moved; the response reports assigned, already booked, unmatched/invalid, and overflow entries.
+
+**Why:** the proposal mentioned "auto-assigned slots" but there is no course-enrollment table. A TA-provided list solves the missing eligibility question. Random order is fairer than first-come for a generated schedule. This adds a little scope but avoids inventing a roster system.
+
+### 7.14 Finalized marks: instructor-only edits, append-only audit
+
+Completing a viva finalizes its Evaluation. Before that, the assigned TA can edit scores freely. After finalization:
+
+- TAs cannot edit.
+- The owning instructor can edit criterion scores/feedback or override the penalty, **with a required reason**.
+- Every change appends an immutable Score Audit Log entry (actor, old value, new value, reason, timestamp).
+
+**Why:** matches the proposal's auditability requirement and "instructor override" idea. Live scoring stays fast for TAs; accountability is preserved by making after-the-fact changes privileged and logged.
+
+### 7.15 Scoring and late-penalty math
+
+- Each Rubric Criterion has a max score and a weight %. All weights in a session must total 100%.
+- Weighted total = `sum((awarded_score / max_score) × weight_percent)`, rounded to 2 decimals, out of 100.
+- Penalty tiers are ordered `{min_late_minutes, penalty_percent}`. Pick the tier with the largest threshold ≤ lateness. No timestamp or on time → 0%.
+- Final score = `max(0, round(raw_weighted_score × (1 − penalty_percent / 100), 2))`.
+
+**Worked example:** criteria are Code (40% weight, max 10 — awarded 8) and Viva (60% weight, max 10 — awarded 5). Weighted total = 0.8×40 + 0.5×60 = 32 + 30 = 62. Submitted 45 minutes late, tier says 10% off → final = 62 × 0.9 = 55.8.
+
+**Why:** percentage weights let different criteria have different max scores; applying the penalty to the total with a zero floor is transparent and easy to verify in tests and in the viva.
+
+### 7.16 Auth scope is deliberately small
+
+- Three roles only; public registration always creates a student; staff accounts come from the seed script.
+- Single JWT access token (default 8 hours), bcrypt password hashing.
+- No refresh tokens, no email verification, no self-service password reset.
+- No file uploads for submitted work (only the timestamp CSV import).
+
+**Why:** enough security for the course scope (hashed passwords, signed tokens, role checks, server-side validation) without building flows the proposal does not need. Fewer moving parts are easier to defend.
+
+### 7.17 Student privacy
+
+Students see their own Slot, live position/ETA, and — only after finalization — their own criterion scores, penalty, and final score. They never see peers' names/scores, draft scores, or staff `feedback_notes` (which stay staff-only).
+
+**Why:** matches the proposal's "transparency vs privacy" conflict. Queue visibility should help a student plan, not expose the class.
+
+### 7.18 Polling, not WebSockets
+
+The frontend polls REST endpoints every 5–10 seconds instead of maintaining WebSocket connections.
+
+**Why:** stateless HTTP is simple, uses the standard course stack, degrades gracefully on unstable Wi-Fi, and is easier to test and defend. The cost is a bounded delay of a few seconds, which is acceptable for a lab queue.
+
+### 7.19 Testing through the HTTP API only
+
+One test seam: pytest sends HTTP requests to the FastAPI app against a real PostgreSQL test database, using an overridden clock. Concurrency tests hit the API from parallel requests.
+
+**Why:** testing at the highest seam checks what the frontend actually uses — statuses, JSON, ETAs, scores, audit entries, CSV output — without tying tests to internal functions. A real Postgres database is needed to honestly test row locking and unique constraints; the injected clock removes sleep-based flakiness.
+
+---
+
+## 8. What we deliberately excluded (and why)
+
+- **Frontend portals** — separate work by Hashaam; this backend exposes the API contract.
+- **Admin / Course Coordinator role** — scope; three roles match FR1 and the 12-week plan.
+- **Course enrollment model / LMS / Teams / portal integrations** — not needed; the CSV import covers submission timestamps.
+- **Excel parsing / file uploads** — CSV only; avoids extra parsing dependencies.
+- **Refresh tokens, email verification, password reset** — course scope; single JWT is enough.
+- **WebSockets** — polling is simpler and sufficient.
+- **Multiple ripple engines** — Hybrid only; alternatives are recorded in ADR-0001 and the prototype branch.
+- **Multi-evaluator averaging** — one Evaluation per viva.
+- **Production deployment/CI** — local setup, migrations, seed, and pytest suite are the deliverables.
+
+---
+
+## 9. Likely viva questions (short answers)
+
+**Q: Why not WebSockets for the live queue?**
+Stateless REST polling every 5–10 seconds is simpler, survives flaky Wi-Fi, and is easy to test/defend. The trade-off is up to ~10 seconds of delay, which is fine for a lab queue.
+
+**Q: How do you prevent two students booking the last Slot?**
+Inside a transaction we lock the Slot row and rely on a unique constraint for one Slot per student per session. Concurrent requests are tested with parallel HTTP calls against real PostgreSQL; exactly one succeeds.
+
+**Q: How does the ripple engine recalculate ETAs?**
+It walks a Lane's Slots in order using actual timestamps for completed/in-progress vivas and projected durations for waiting ones. Not-checked-in students keep their booked time as a floor; checked-in students can be pulled earlier if the Lane is free; scheduled breaks absorb overruns; live breaks push ETAs to their end. It runs after every queue change and after the lazy no-show sweep.
+
+**Q: What happens if a viva overruns by 10 minutes?**
+Students behind it are pushed forward from the viva's actual finish; if a scheduled break fits within that delay, later students can stay on their booked times. Showing a checked-in student earlier is only allowed for present students.
+
+**Q: What happens if a student doesn't show up?**
+Once booked start + 5-minute grace passes without check-in, the next queue request sweeps them to no-show. First miss: re-queued 3 positions back once (if it fits before session end). Second miss: terminal no-show. TAs/instructors can override with a reason.
+
+**Q: Why does a GET request sometimes change data (the no-show sweep)?**
+It is a deliberate lazy sweep so ETAs stay accurate without a cron worker. It runs in one transaction and is recorded as a system Queue Event; the injected clock makes it deterministic to test.
+
+**Q: Can a TA change a score after finalizing?**
+No. Only the owning instructor can edit a finalized score or override the penalty, with a required reason; every change is appended to the immutable Score Audit Log. TAs can edit freely before finalization.
+
+**Q: Why is the late penalty based on a CSV file instead of the Teams/portal?**
+Integrations are out of scope for a course project and student-entered times are not trustworthy. The CR/TA already has the submission times, so a simple `reg_no, submitted_at` CSV keeps the workflow automated without external dependencies.
+
+**Q: Why is the session frozen once it is published?**
+Students have booked Slots based on the schedule; changing slot length, breaks, or rubric after booking would break their expectations and corrupt scores. Draft is fully editable; publish locks it.
+
+**Q: Why one ripple engine instead of three policies?**
+A prototype compared three rules; Hybrid balanced predictability with flexibility (present students can move earlier, breaks absorb drift, absent students keep their booked floor). One parameterised engine is much easier to test and defend than three switchable algorithms.
+
+**Q: Why PostgreSQL instead of something simpler like SQLite?**
+We need real transactions, row locking for concurrent bookings, foreign-key integrity, and aggregate queries for analytics. PostgreSQL also gives us a realistic test database.
+
+**Q: How do you stop a student from seeing others' data?**
+Every route checks the JWT role and ownership. Student responses include only their own Slot/live progress and, once finalized, their own Evaluation; peer names, scores, and staff feedback notes are never returned.
+
+**Q: Why no Admin role?**
+The proposal mentioned a Course Coordinator in one table but listed only three roles in FR1, the schema, and the development plan. Three roles with script-provisioned staff keep scope realistic; Admin can be added later.
+
+---
+
+## 10. Build status (update as we go)
+
+- ✅ Proposal, glossary, decision records (ADRs), backend spec (Issue #1), ticket breakdown (#2–#14)
+- ✅ Clickable ripple-policy prototype on branch `prototype/ripple-policy` (not merged; decision recorded in ADR-0001)
+- ⏳ Application code: next up is **#2 — Backend scaffold, auth & RBAC foundation**
+- Remaining tickets follow the dependency graph on GitHub; the frontier starts at #2.
+
+---
+
+## 11. How to maintain these notes
+
+When a decision changes during implementation:
+
+1. Check whether the domain wording changed → update `GLOSSARY.md`.
+2. If it is a hard-to-reverse, surprising trade-off → add or update an ADR in `docs/adr/`.
+3. Update the matching section here in `docs/viva-notes.md` (and the build status if a ticket finishes).
+4. Mention it in the commit message.
+
+This keeps the viva notes honest and short — the full detail always lives in the ADRs, spec, and issues.
