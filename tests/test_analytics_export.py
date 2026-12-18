@@ -594,6 +594,18 @@ def test_analytics_active_session_reports_progress_duration_scores_per_ta_penalt
         },
     ]
 
+    consistency = client.get(
+        f"/api/v1/sessions/{env['session_id']}/analytics/ta-consistency",
+        headers=env["instructor_headers"],
+    )
+    assert consistency.status_code == 200, consistency.text
+    consistency_body = consistency.json()
+    assert consistency_body["session_mean_final_score"] == 62.0
+    assert [
+        (cell["evaluation_count"], cell["average_final_score"])
+        for cell in consistency_body["overall_by_ta"]
+    ] == [(1, 62.0), (0, None)]
+
 
 def _build_completed_session(client, clock):
     env = _bootstrap(
