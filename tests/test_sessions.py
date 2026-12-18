@@ -64,7 +64,9 @@ def test_instructor_creates_draft_session_with_defaults(
     assert body["lanes"] == []
 
 
-def test_session_endpoints_require_instructor_role(client, clock) -> None:
+def test_session_endpoints_require_authentication_and_instructor_for_create(
+    client, clock
+) -> None:
     provision_user(
         now=clock.now(),
         role=Role.TA,
@@ -80,8 +82,9 @@ def test_session_endpoints_require_instructor_role(client, clock) -> None:
     unauth = client.get("/api/v1/sessions")
     assert_error_envelope(unauth, 401, "not_authenticated")
 
-    forbidden = client.get("/api/v1/sessions", headers=ta_headers)
-    assert_error_envelope(forbidden, 403, "forbidden")
+    unassigned_ta_read = client.get("/api/v1/sessions", headers=ta_headers)
+    assert unassigned_ta_read.status_code == 200
+    assert unassigned_ta_read.json() == []
 
     forbidden_create = client.post(
         "/api/v1/sessions", headers=ta_headers, json=session_payload()

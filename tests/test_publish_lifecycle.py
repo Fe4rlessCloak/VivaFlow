@@ -909,3 +909,198 @@ def test_complete_allows_terminal_booked_and_unbooked_open_slots(
     assert slot_states[slots[1].id] == ("no_show", second_student["id"])
     assert slot_states[slots[2].id] == ("open", None)
     assert slot_states[slots[3].id] == ("open", None)
+
+
+def test_assigned_ta_reads_only_own_lane_scope(
+    client, clock, instructor_headers
+) -> None:
+    session, lane_one, _ = _create_publishable_draft(
+        client, clock, instructor_headers, ta_suffix="scope1"
+    )
+    session_id = session["id"]
+    lane_two = _create_lane(
+        client,
+        instructor_headers,
+        session_id,
+        _provision_ta(clock, "scope2"),
+    )
+    published = client.post(
+        f"/api/v1/sessions/{session_id}/publish",
+        headers=instructor_headers,
+    )
+    assert published.status_code == 200, published.text
+
+    _provision_ta(clock, "scope3")
+    ta_one_headers = _ta_headers(client, "scope1")
+    ta_two_headers = _ta_headers(client, "scope2")
+    ta_three_headers = _ta_headers(client, "scope3")
+
+    listed = client.get("/api/v1/sessions", headers=ta_one_headers)
+    assert listed.status_code == 200
+    assert [item["id"] for item in listed.json()] == [session_id]
+    listed_session = listed.json()[0]
+    assert [lane["id"] for lane in listed_session["lanes"]] == [lane_one["id"]]
+    assert listed_session["slots"]
+    assert all(
+        slot["lane_id"] == lane_one["id"]
+        for slot in listed_session["slots"]
+    )
+    assert listed_session["rubric_weight_total"] == 100.0
+    assert listed_session["submission_deadline"] is not None
+
+    detail = client.get(
+        f"/api/v1/sessions/{session_id}", headers=ta_one_headers
+    )
+    assert detail.status_code == 200
+    body = detail.json()
+    assert [lane["id"] for lane in body["lanes"]] == [lane_one["id"]]
+    assert all(slot["lane_id"] == lane_one["id"] for slot in body["slots"])
+    assert lane_two["id"] not in {lane["id"] for lane in body["lanes"]}
+    assert lane_two["id"] not in {slot["lane_id"] for slot in body["slots"]}
+
+    other_lane = client.get(
+        f"/api/v1/sessions/{session_id}", headers=ta_two_headers
+    )
+    assert other_lane.status_code == 200
+    assert [lane["id"] for lane in other_lane.json()["lanes"]] == [
+        lane_two["id"]
+    ]
+    assert all(
+        slot["lane_id"] == lane_two["id"]
+        for slot in other_lane.json()["slots"]
+    )
+
+    unassigned_list = client.get(
+        "/api/v1/sessions", headers=ta_three_headers
+    )
+    assert unassigned_list.status_code == 200
+    assert unassigned_list.json() == []
+    unassigned_detail = client.get(
+        f"/api/v1/sessions/{session_id}", headers=ta_three_headers
+    )
+    assert_error_envelope(unassigned_detail, 404, "session_not_found")
+
+
+def test_student_sees_only_open_sessions_bookable_info(
+    client, clock, instructor_headers
+) -> None:
+    open_session, open_lane, _ = _create_publishable_draft(
+        client, clock, instructor_headers, ta_suffix="visible"
+    )
+    open_id = open_session["id"]
+    published = client.post(
+        f"/api/v1/sessions/{open_id}/publish", headers=instructor_headers
+    )
+    assert published.status_code == 200, published.text
+
+    draft_session, _, _ = _create_publishable_draft(
+        client, clock, instructor_headers, ta_suffix="drafthidden"
+    )
+    active_session, _, _ = _create_publishable_draft(
+        client, clock, instructor_headers, ta_suffix="activehidden"
+    )
+    assert client.post(
+        f"/api/v1/sessions/{active_session['id']}/publish",
+        headers=instructor_headers,
+    ).status_code == 200
+    assert client.post(
+        f"/api/v1/sessions/{active_session['id']}/start",
+        headers=instructor_headers,
+    ).status_code == 200
+    completed_session, _, _ = _create_publishable_draft(
+        client, clock, instructor_headers, ta_suffix="completedhidden"
+    )
+    assert client.post(
+        f"/api/v1/sessions/{completed_session['id']}/publish",
+        headers=instructor_headers,
+    ).status_code == 200
+    assert client.post(
+        f"/api/v1/sessions/{completed_session['id']}/start",
+        headers=instructor_headers,
+    ).status_code == 200
+    assert client.post(
+        f"/api/v1/sessions/{completed_session['id']}/complete",
+        headers=instructor_headers,
+    ).status_code == 200
+
+    student, student_headers = _register_and_login_student(client, "visible")
+
+    listed = client.get("/api/v1/sessions", headers=student_headers)
+    assert listed.status_code == 200
+    assert [item["id"] for item in listed.json()] == [open_id]
+
+    detail = client.get(
+        f"/api/v1/sessions/{open_id}", headers=student_headers
+    )
+    assert detail.status_code == 200
+    body = detail.json()
+    assert set(body) == {
+        "id",
+        "title",
+        "course_code",
+        "start_time",
+        "end_time",
+        "slot_duration_mins",
+        "status",
+        "timezone",
+        "lanes",
+        "slots",
+    }
+    assert body["id"] == open_id
+    assert body["status"] == "open"
+    assert body["lanes"] == [
+        {"id": open_lane["id"], "lane_order": open_lane["lane_order"]}
+    ]
+    assert body["slots"]
+    assert all(
+        set(slot) == {
+            "id",
+            "lane_id",
+            "slot_number",
+            "scheduled_start",
+            "status",
+        }
+        for slot in body["slots"]
+    )
+    assert all(
+        slot["status"] == "open" and slot["lane_id"] == open_lane["id"]
+        for slot in body["slots"]
+    )
+
+    with SessionLocal() as db:
+        first_slot = db.scalar(
+            select(Slot)
+            .where(Slot.session_id == open_id)
+            .order_by(Slot.lane_id, Slot.slot_number)
+        )
+        assert first_slot is not None
+        first_slot.student_id = student["id"]
+        first_slot.status = "waiting"
+        db.commit()
+    after_booking = client.get(
+        f"/api/v1/sessions/{open_id}", headers=student_headers
+    )
+    assert after_booking.status_code == 200
+    assert all(
+        slot["id"] != first_slot.id
+        for slot in after_booking.json()["slots"]
+    )
+    assert len(after_booking.json()["slots"]) == len(body["slots"]) - 1
+
+    for hidden_id in (
+        draft_session["id"],
+        active_session["id"],
+        completed_session["id"],
+    ):
+        hidden = client.get(
+            f"/api/v1/sessions/{hidden_id}", headers=student_headers
+        )
+        assert_error_envelope(hidden, 404, "session_not_found")
+
+    rubric = client.get(
+        f"/api/v1/sessions/{open_id}/rubric-criteria",
+        headers=student_headers,
+    )
+    assert_error_envelope(rubric, 403, "forbidden")
+    unauth = client.get(f"/api/v1/sessions/{open_id}")
+    assert_error_envelope(unauth, 401, "not_authenticated")

@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
-from app.api.deps import DbSession, Now
+from app.api.deps import CurrentUser, DbSession, Now
 from app.api.deps import require_roles
 from app.core.errors import AppError
 from app.models.session import (
@@ -31,6 +31,9 @@ from app.schemas.session import (
     LaneRead,
     LaneUpdate,
     PenaltyTier,
+    PublicLaneRead,
+    PublicSessionRead,
+    PublicSlotRead,
     RubricConfigResponse,
     RubricCriterionCreate,
     RubricCriterionRead,
@@ -114,27 +117,65 @@ def create_session(
     return SessionRead.model_validate(session)
 
 
-@router.get("", response_model=list[SessionRead])
+@router.get("", response_model=list[SessionRead | PublicSessionRead])
 def list_sessions(
     db: DbSession,
-    current_user: InstructorUser,
-) -> list[SessionRead]:
+    current_user: CurrentUser,
+) -> list[SessionRead | PublicSessionRead]:
+    role = Role(current_user.role)
+    if role == Role.INSTRUCTOR:
+        sessions = db.scalars(
+            select(EvaluationSession)
+            .where(EvaluationSession.instructor_id == current_user.id)
+            .order_by(EvaluationSession.id)
+        ).all()
+        return [SessionRead.model_validate(session) for session in sessions]
+
+    if role == Role.TA:
+        assigned_ids = select(Lane.session_id).where(
+            Lane.ta_id == current_user.id
+        )
+        sessions = db.scalars(
+            select(EvaluationSession)
+            .where(EvaluationSession.id.in_(assigned_ids))
+            .order_by(EvaluationSession.id)
+        ).all()
+        return [
+            _ta_scoped_session_read(session, current_user.id)
+            for session in sessions
+        ]
+
     sessions = db.scalars(
         select(EvaluationSession)
-        .where(EvaluationSession.instructor_id == current_user.id)
+        .where(EvaluationSession.status == SessionStatus.OPEN.value)
         .order_by(EvaluationSession.id)
     ).all()
-    return [SessionRead.model_validate(session) for session in sessions]
+    return [_public_session_read(session) for session in sessions]
 
 
-@router.get("/{session_id}", response_model=SessionRead)
+@router.get("/{session_id}", response_model=SessionRead | PublicSessionRead)
 def read_session(
     session_id: int,
     db: DbSession,
-    current_user: InstructorUser,
-) -> SessionRead:
-    session = _get_owned_session(db, session_id, current_user)
-    return SessionRead.model_validate(session)
+    current_user: CurrentUser,
+) -> SessionRead | PublicSessionRead:
+    session = db.get(EvaluationSession, session_id)
+    if session is None:
+        raise _session_not_found()
+    role = Role(current_user.role)
+    if role == Role.INSTRUCTOR:
+        if session.instructor_id != current_user.id:
+            raise _session_not_found()
+        return SessionRead.model_validate(session)
+    if role == Role.TA:
+        if not any(
+            lane.ta_id == current_user.id for lane in session.lanes
+        ):
+            raise _session_not_found()
+        return _ta_scoped_session_read(session, current_user.id)
+    if session.status != SessionStatus.OPEN.value:
+        raise _session_not_found()
+    return _public_session_read(session)
 
 
 @router.patch("/{session_id}", response_model=SessionRead)
@@ -759,6 +800,50 @@ def _stored_penalty_tiers_valid(tiers: object) -> bool:
             return False
         previous = tier.min_late_minutes
     return True
+
+
+def _ta_scoped_session_read(
+    session: EvaluationSession, ta_id: int
+) -> SessionRead:
+    base = SessionRead.model_validate(session)
+    own_lanes = [lane for lane in base.lanes if lane.ta_id == ta_id]
+    own_lane_ids = {lane.id for lane in own_lanes}
+    return base.model_copy(
+        update={
+            "lanes": own_lanes,
+            "slots": [
+                slot for slot in base.slots if slot.lane_id in own_lane_ids
+            ],
+        }
+    )
+
+
+def _public_session_read(session: EvaluationSession) -> PublicSessionRead:
+    return PublicSessionRead(
+        id=session.id,
+        title=session.title,
+        course_code=session.course_code,
+        start_time=session.start_time,
+        end_time=session.end_time,
+        slot_duration_mins=session.slot_duration_mins,
+        status=SessionStatus(session.status),
+        timezone=session.timezone,
+        lanes=[
+            PublicLaneRead(id=lane.id, lane_order=lane.lane_order)
+            for lane in session.lanes
+        ],
+        slots=[
+            PublicSlotRead(
+                id=slot.id,
+                lane_id=slot.lane_id,
+                slot_number=slot.slot_number,
+                scheduled_start=slot.scheduled_start,
+                status=SlotStatus(slot.status),
+            )
+            for slot in session.slots
+            if slot.status == SlotStatus.OPEN.value
+        ],
+    )
 
 
 def _rubric_response(session: EvaluationSession) -> RubricConfigResponse:

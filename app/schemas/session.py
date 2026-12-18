@@ -351,6 +351,38 @@ class SlotRead(BaseModel):
     updated_at: datetime
 
 
+class PublicLaneRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    lane_order: int
+
+
+class PublicSlotRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    lane_id: int
+    slot_number: int
+    scheduled_start: datetime
+    status: SlotStatus
+
+
+class PublicSessionRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    title: str
+    course_code: str
+    start_time: datetime
+    end_time: datetime
+    slot_duration_mins: int
+    status: SessionStatus
+    timezone: str
+    lanes: list[PublicLaneRead]
+    slots: list[PublicSlotRead]
+
+
 class SessionRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
