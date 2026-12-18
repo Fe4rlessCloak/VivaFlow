@@ -267,3 +267,306 @@ def test_instructor_uploads_csv_applies_submission_time_and_persists_import_even
     )
     assert history.status_code == 200, history.text
     assert history.json() == [body]
+
+
+def test_import_report_cases_header_validation_and_blank_rows(
+    client, clock
+) -> None:
+    env = _bootstrap(client, clock)
+    student, student_headers = _register_student(client, "report")
+    not_booked_student, _ = _register_student(client, "notbooked")
+    slot_id = env["slots"][0]["id"]
+    _book(client, env["session_id"], slot_id, student_headers)
+
+    bad_header = _upload_csv(
+        client,
+        env["session_id"],
+        env["instructor_headers"],
+        "reg_no,submitted\nFA23-BCS-Q11-REPORT,2026-01-20T09:15:00Z\n",
+    )
+    error = assert_error_envelope(
+        bad_header, 422, "invalid_submission_import_header"
+    )
+    assert error["details"] == {
+        "expected": ["reg_no", "submitted_at"],
+        "actual": ["reg_no", "submitted"],
+    }
+    extra_header = _upload_csv(
+        client,
+        env["session_id"],
+        env["instructor_headers"],
+        "reg_no,submitted_at,extra\n",
+    )
+    assert_error_envelope(
+        extra_header, 422, "invalid_submission_import_header"
+    )
+    empty_body = _upload_csv(client, env["session_id"], env["instructor_headers"], "")
+    assert_error_envelope(empty_body, 422, "invalid_submission_import_header")
+
+    history_empty = client.get(
+        f"/api/v1/sessions/{env['session_id']}/submission-imports",
+        headers=env["instructor_headers"],
+    )
+    assert history_empty.status_code == 200
+    assert history_empty.json() == []
+    session = _read_session(client, env["session_id"], env["instructor_headers"])
+    assert all(slot["submission_time"] is None for slot in session["slots"])
+
+    csv_text = (
+        "\ufeff reg_no , submitted_at \n"
+        "\n"
+        " FA23-BCS-Q11-REPORT , 2026-01-20T09:15:00Z \n"
+        "FA23-UNKNOWN-999,2026-01-20T09:20:00Z\n"
+        "FA23-BCS-Q11-NOTBOOKED,2026-01-20T09:25:00Z\n"
+        "FA23-BCS-Q11-REPORT,\n"
+        "FA23-BCS-Q11-REPORT,not-a-timestamp\n"
+        "FA23-BCS-Q11-REPORT,2026-01-20T09:30:00Z,extra\n"
+        ",2026-01-20T09:35:00Z\n"
+    )
+    response = _upload_csv(
+        client, env["session_id"], env["instructor_headers"], csv_text
+    )
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert body["summary"] == {
+        "total": 7,
+        "applied": 1,
+        "unknown_reg_no": 1,
+        "not_booked": 1,
+        "invalid": 4,
+        "flagged_finalized": 0,
+    }
+    rows = body["rows"]
+    assert [row["row_number"] for row in rows] == [3, 4, 5, 6, 7, 8, 9]
+    assert [row["outcome"] for row in rows] == [
+        "applied",
+        "unknown_reg_no",
+        "not_booked",
+        "invalid",
+        "invalid",
+        "invalid",
+        "invalid",
+    ]
+
+    applied, unknown, not_booked, missing_ts, bad_ts, extra_col, missing_reg = rows
+    assert applied["reg_no"] == "FA23-BCS-Q11-REPORT"
+    assert applied["submitted_at"] == "2026-01-20T09:15:00Z"
+    assert applied["parsed_submitted_at"] == "2026-01-20T09:15:00Z"
+    assert applied["student_id"] == student["id"]
+    assert applied["slot_id"] == slot_id
+    assert applied["lane_id"] == env["lane_id"]
+    assert applied["message"] == "Submission time applied to Slot."
+
+    assert unknown["reg_no"] == "FA23-UNKNOWN-999"
+    assert unknown["parsed_submitted_at"] == "2026-01-20T09:20:00Z"
+    assert unknown["student_id"] is None
+    assert unknown["slot_id"] is None
+
+    assert not_booked["reg_no"] == "FA23-BCS-Q11-NOTBOOKED"
+    assert not_booked["parsed_submitted_at"] == "2026-01-20T09:25:00Z"
+    assert not_booked["student_id"] == not_booked_student["id"]
+    assert not_booked["slot_id"] is None
+
+    assert missing_ts["submitted_at"] is None
+    assert missing_ts["parsed_submitted_at"] is None
+    assert bad_ts["parsed_submitted_at"] is None
+    assert extra_col["parsed_submitted_at"] is None
+    assert missing_reg["parsed_submitted_at"] == "2026-01-20T09:35:00Z"
+    assert all(row["message"] for row in rows)
+
+    session = _read_session(client, env["session_id"], env["instructor_headers"])
+    slot = next(item for item in session["slots"] if item["id"] == slot_id)
+    assert slot["submission_time"] == "2026-01-20T09:15:00Z"
+
+
+def test_naive_timestamp_uses_session_timezone_and_reupload_overwrites_unfinalized(
+    client, clock
+) -> None:
+    env = _bootstrap(client, clock, timezone_name="Asia/Karachi")
+    student, student_headers = _register_student(client, "timezone")
+    slot_id = env["slots"][0]["id"]
+    _book(client, env["session_id"], slot_id, student_headers)
+
+    first = _upload_csv(
+        client,
+        env["session_id"],
+        env["ta_headers"],
+        "reg_no,submitted_at\nFA23-BCS-Q11-TIMEZONE,2026-01-20T14:15:00\n",
+    )
+    assert first.status_code == 201, first.text
+    first_body = first.json()
+    assert first_body["uploaded_by_id"] == env["ta_id"]
+    assert first_body["rows"][0]["parsed_submitted_at"] == "2026-01-20T09:15:00Z"
+    assert first_body["rows"][0]["submitted_at"] == "2026-01-20T14:15:00"
+    session = _read_session(client, env["session_id"], env["instructor_headers"])
+    slot = next(item for item in session["slots"] if item["id"] == slot_id)
+    assert slot["submission_time"] == "2026-01-20T09:15:00Z"
+
+    second = _upload_csv(
+        client,
+        env["session_id"],
+        env["instructor_headers"],
+        "reg_no,submitted_at\nFA23-BCS-Q11-TIMEZONE,2026-01-20T15:00:00\n",
+    )
+    assert second.status_code == 201, second.text
+    second_body = second.json()
+    assert second_body["uploaded_by_id"] == env["instructor_id"]
+    assert second_body["rows"][0]["outcome"] == "applied"
+    assert second_body["rows"][0]["parsed_submitted_at"] == "2026-01-20T10:00:00Z"
+    session = _read_session(client, env["session_id"], env["instructor_headers"])
+    slot = next(item for item in session["slots"] if item["id"] == slot_id)
+    assert slot["submission_time"] == "2026-01-20T10:00:00Z"
+
+    history = client.get(
+        f"/api/v1/sessions/{env['session_id']}/submission-imports",
+        headers=env["ta_headers"],
+    )
+    assert history.status_code == 200, history.text
+    assert [item["id"] for item in history.json()] == [
+        first_body["id"],
+        second_body["id"],
+    ]
+
+
+def _activate(client, env: dict[str, Any], clock, *, at: datetime | None = None):
+    clock.current = at or T0
+    response = client.post(
+        f"/api/v1/sessions/{env['session_id']}/start",
+        headers=env["instructor_headers"],
+    )
+    assert response.status_code == 200, response.text
+    return response
+
+
+def _check_in(client, session_id: int, slot_id: int, headers: dict[str, str]):
+    response = client.post(
+        f"/api/v1/sessions/{session_id}/slots/{slot_id}/check-in",
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+    return response
+
+
+def _start(client, session_id: int, slot_id: int, headers: dict[str, str]):
+    response = client.post(
+        f"/api/v1/sessions/{session_id}/slots/{slot_id}/start",
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+    return response
+
+
+def _complete(
+    client,
+    session_id: int,
+    slot_id: int,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+):
+    response = client.post(
+        f"/api/v1/sessions/{session_id}/slots/{slot_id}/complete",
+        headers=headers,
+        json=payload,
+    )
+    assert response.status_code == 200, response.text
+    return response
+
+
+def _get_staff_evaluation(
+    client, session_id: int, slot_id: int, headers: dict[str, str]
+):
+    response = client.get(
+        f"/api/v1/sessions/{session_id}/slots/{slot_id}/evaluation",
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_import_flags_finalized_rows_without_changing_slot_or_score(
+    client, clock
+) -> None:
+    env = _bootstrap(
+        client, clock, submission_deadline="2026-01-20T10:00:00Z"
+    )
+    student, student_headers = _register_student(client, "finalized")
+    slot_id = env["slots"][0]["id"]
+    _book(client, env["session_id"], slot_id, student_headers)
+    _activate(client, env, clock)
+    clock.current = _at(1)
+    _check_in(client, env["session_id"], slot_id, student_headers)
+    clock.current = _at(2)
+    _start(client, env["session_id"], slot_id, env["ta_headers"])
+
+    first = _upload_csv(
+        client,
+        env["session_id"],
+        env["ta_headers"],
+        "reg_no,submitted_at\nFA23-BCS-Q11-FINALIZED,2026-01-20T09:45:00Z\n",
+    )
+    assert first.status_code == 201, first.text
+    assert first.json()["rows"][0]["outcome"] == "applied"
+
+    code_id = next(c["id"] for c in env["criteria"] if c["title"] == "Code")
+    viva_id = next(c["id"] for c in env["criteria"] if c["title"] == "Viva")
+    clock.current = _at(20)
+    _complete(
+        client,
+        env["session_id"],
+        slot_id,
+        env["ta_headers"],
+        {
+            "criterion_scores": [
+                {"criterion_id": code_id, "awarded_score": 8},
+                {"criterion_id": viva_id, "awarded_score": 5},
+            ]
+        },
+    )
+    evaluation_before = _get_staff_evaluation(
+        client, env["session_id"], slot_id, env["ta_headers"]
+    )
+    assert evaluation_before["finalized"] is True
+    assert evaluation_before["raw_weighted_score"] == 62.0
+    assert evaluation_before["final_score"] == 62.0
+    assert evaluation_before["penalty_percent"] == 0.0
+
+    clock.current = _at(25)
+    second = _upload_csv(
+        client,
+        env["session_id"],
+        env["instructor_headers"],
+        "reg_no,submitted_at\nFA23-BCS-Q11-FINALIZED,2026-01-20T11:00:00Z\n",
+    )
+    assert second.status_code == 201, second.text
+    second_body = second.json()
+    assert second_body["summary"] == {
+        "total": 1,
+        "applied": 0,
+        "unknown_reg_no": 0,
+        "not_booked": 0,
+        "invalid": 0,
+        "flagged_finalized": 1,
+    }
+    flagged = second_body["rows"][0]
+    assert flagged["outcome"] == "flagged_finalized"
+    assert flagged["student_id"] == student["id"]
+    assert flagged["slot_id"] == slot_id
+    assert flagged["lane_id"] == env["lane_id"]
+    assert flagged["parsed_submitted_at"] == "2026-01-20T11:00:00Z"
+    assert flagged["submitted_at"] == "2026-01-20T11:00:00Z"
+
+    session = _read_session(client, env["session_id"], env["instructor_headers"])
+    slot = next(item for item in session["slots"] if item["id"] == slot_id)
+    assert slot["submission_time"] == "2026-01-20T09:45:00Z"
+    evaluation_after = _get_staff_evaluation(
+        client, env["session_id"], slot_id, env["ta_headers"]
+    )
+    assert evaluation_after == evaluation_before
+
+    detail = client.get(
+        f"/api/v1/sessions/{env['session_id']}/submission-imports/"
+        f"{second_body['id']}",
+        headers=env["ta_headers"],
+    )
+    assert detail.status_code == 200, detail.text
+    assert detail.json() == second_body
