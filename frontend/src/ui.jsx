@@ -2,32 +2,49 @@ import { useState, useEffect, useCallback } from "react";
 import { api } from "./api";
 
 export function useRead(path, interval = 0, onClosed) {
-  const [data, setData] = useState(null);
-  const [error, setError] = useState("");
+  const [state, setState] = useState({ path: null, data: null, error: "" });
   const [version, setVersion] = useState(0);
   useEffect(() => {
     const controller = new AbortController();
     let stopped = false,
-      timer;
+      timer,
+      closed = false;
     async function read() {
       try {
         const result = await api(path, "GET", undefined, controller.signal);
-        if (!stopped) {
-          setData(result);
-          setError("");
-        }
+        if (!stopped) setState({ path, data: result, error: "" });
       } catch (e) {
-        if (!stopped && e.code === "session_not_active" && onClosed) {
-          setData(null);
-          setError(e.message);
-          onClosed();
-          return;
+        if (stopped) return;
+        const message = e.message || "Request failed.";
+        if (e.code === "session_not_active") {
+          setState({ path, data: null, error: message });
+          if (onClosed) {
+            if (!closed) {
+              closed = true;
+              onClosed();
+            }
+            return;
+          }
+        } else {
+          setState((current) => ({
+            path,
+            data: current.path === path ? current.data : null,
+            error: message,
+          }));
         }
-        if (!stopped) setError(e.message);
       }
       if (!stopped && interval) timer = setTimeout(read, interval);
     }
-    if (path) read();
+    if (path) {
+      setState((current) =>
+        current.path === path
+          ? { ...current, error: "" }
+          : { path, data: null, error: "" },
+      );
+      read();
+    } else {
+      setState({ path: null, data: null, error: "" });
+    }
     return () => {
       stopped = true;
       controller.abort();
@@ -35,6 +52,9 @@ export function useRead(path, interval = 0, onClosed) {
     };
   }, [path, interval, version, onClosed]);
   const refresh = useCallback(() => setVersion((v) => v + 1), []);
+  const current = state.path === path ? state : null;
+  const data = path ? (current?.data ?? null) : null;
+  const error = path ? (current?.error ?? "") : "";
   const notice = error ? (
     <p role="alert">
       {error} <button onClick={refresh}>Retry</button>

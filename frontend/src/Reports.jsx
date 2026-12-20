@@ -1,40 +1,97 @@
+import { useState } from "react";
 import { api, date } from "./api";
 import { Form, useRead } from "./ui";
 
+function pageUrl(path, page, pageSize) {
+  const query = new URLSearchParams({
+    limit: String(pageSize + 1),
+    offset: String((page - 1) * pageSize),
+  }).toString();
+  return path + (path.includes("?") ? "&" : "?") + query;
+}
+
+export function ImportDetails({ record: r, open = false }) {
+  return (
+    <details open={open}>
+      <summary>
+        {r.original_filename ?? "Submission import"} · {date(r.created_at)} ·{" "}
+        {r.summary.applied} of {r.summary.total} applied
+        {r.uploaded_by_id != null &&
+          " · Uploaded by user #" + r.uploaded_by_id}
+      </summary>
+      {r.rows.map((row) => (
+        <p key={row.row_number}>
+          {row.reg_no} · {row.outcome} · {row.message}
+        </p>
+      ))}
+    </details>
+  );
+}
+
 export function History({ path }) {
-  const { data, notice, refresh } = useRead(path);
+  const pageSize = path.includes("/submission-imports") ? 50 : 100;
+  const [paging, setPaging] = useState({ path, page: 1 });
+  const page = paging.path === path ? paging.page : 1;
+  const { data, notice, refresh } = useRead(pageUrl(path, page, pageSize));
+  const go = (next) => setPaging({ path, page: next });
+  const rows = data?.slice(0, pageSize);
+  const hasMore = (data?.length ?? 0) > pageSize;
   return (
     <>
-      <button className="light" onClick={refresh}>
+      <button type="button" className="light" onClick={refresh}>
         Refresh history
       </button>
       {notice}
-      {data?.length === 0 && <p>No records yet.</p>}
-      {data?.map((r) =>
+      {rows?.length === 0 && (
+        <p>{page === 1 ? "No records yet." : "No records on this page."}</p>
+      )}
+      {rows?.map((r) =>
         r.summary ? (
-          <details key={r.id}>
-            <summary>
-              {r.original_filename} · {date(r.created_at)} · {r.summary.applied}{" "}
-              of {r.summary.total} applied
-            </summary>
-            {r.rows.map((row) => (
-              <p key={row.row_number}>
-                {row.reg_no} · {row.outcome} · {row.message}
-              </p>
-            ))}
-          </details>
+          <ImportDetails key={r.id} record={r} />
+        ) : r.field !== undefined || r.changed_at !== undefined ? (
+          <p key={r.id}>
+            {date(r.changed_at || r.created_at)} · {r.field}
+            {r.criterion_id != null && " · criterion #" + r.criterion_id}
+            {" · "}
+            {JSON.stringify(r.previous_value)} → {JSON.stringify(r.new_value)}
+            {" · "}
+            {r.reason}
+            {" · "}
+            {r.changed_by_id == null
+              ? "Changed by system"
+              : "Changed by user #" + r.changed_by_id}
+          </p>
         ) : (
           <p key={r.id}>
-            {date(r.changed_at || r.created_at)} · {r.event_type || r.field} ·{" "}
-            {r.field
-              ? JSON.stringify(r.previous_value) +
-                " → " +
-                JSON.stringify(r.new_value)
-              : "Slot #" + (r.slot_id ?? "—")}{" "}
-            · {r.reason}
+            {date(r.created_at)} · {r.event_type} · Slot #
+            {r.slot_id ?? "—"}
+            {r.delta_minutes != null &&
+              " · delta " + r.delta_minutes + " min"}
+            {" · "}
+            {r.actor_id == null ? "System" : "user #" + r.actor_id}
+            {r.reason && " · " + r.reason}
           </p>
         ),
       )}
+      <div className="row">
+        <button
+          type="button"
+          className="light"
+          disabled={page <= 1}
+          onClick={() => go(page - 1)}
+        >
+          Previous
+        </button>
+        <span>Page {page}</span>
+        <button
+          type="button"
+          className="light"
+          disabled={!hasMore}
+          onClick={() => go(page + 1)}
+        >
+          Next
+        </button>
+      </div>
     </>
   );
 }
@@ -64,6 +121,7 @@ function Bar({ label, value, maximum = 100, unit = "" }) {
           className="w-full accent-teal-700"
           max={maximum}
           value={value}
+          aria-label={label}
         />
       )}
       <span>{value == null ? "—" : value + unit}</span>
@@ -146,6 +204,7 @@ export default function Reports({ path, id }) {
             className="w-full"
             max={a.slot_progress.total}
             value={a.slot_progress.completed}
+            aria-label="Slots completed"
           />
           <Breakdown report={a} />
         </>

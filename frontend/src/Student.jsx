@@ -1,17 +1,20 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { api, date, optional } from "./api";
+import { readSavedSlots, saveSlotShortcut } from "./storage";
 import { Form, Status, useRead } from "./ui";
 
 export default function Student({ user, id, path }) {
   const [state, setState] = useState({});
   const [version, setVersion] = useState(0);
-  const refresh = useCallback(() => setVersion((v) => v + 1), []);
+  const [liveClosed, setLiveClosed] = useState(false);
+  const refresh = useCallback(() => {
+    setLiveClosed(false);
+    setVersion((v) => v + 1);
+  }, []);
+  const handleLiveClosed = useCallback(() => setLiveClosed(true), []);
   const key = "vf.slots." + user.id;
   function save(title) {
-    const saved = JSON.parse(localStorage.getItem(key) || "{}");
-    if (title) saved[id] = title;
-    else delete saved[id];
-    localStorage.setItem(key, JSON.stringify(saved));
+    saveSlotShortcut(key, id, title);
   }
   useEffect(() => {
     let cancelled = false;
@@ -24,7 +27,7 @@ export default function Student({ user, id, path }) {
       if (slot)
         save(
           session?.title ||
-            JSON.parse(localStorage.getItem(key) || "{}")[id] ||
+            readSavedSlots(key)[id] ||
             "Evaluation Session",
         );
       setState({ session, slot });
@@ -69,6 +72,7 @@ export default function Student({ user, id, path }) {
           <h2>
             Slot {slot.slot_number} · {date(slot.scheduled_start)}
           </h2>
+          {slot.requeue_count > 0 && <Requeued count={slot.requeue_count} />}
           <p>
             Lane ID {slot.lane_id} · Keep Evaluation Session ID {id} for live
             access.
@@ -80,11 +84,26 @@ export default function Student({ user, id, path }) {
               run={() => book(slot)}
             />
           ) : slot.status === "completed" ? (
-            <Result path={path} />
+            <Result path={path} version={version} />
           ) : slot.status === "no_show" ? (
-            <Status value="no_show" />
+            <>
+              <Status value="no_show" />
+              {liveClosed ? (
+                <p>This Evaluation Session is closed.</p>
+              ) : (
+                <NoShowWatch
+                  path={path}
+                  onReinstated={refresh}
+                  onClosed={handleLiveClosed}
+                />
+              )}
+            </>
           ) : (
-            <Live path={path} refresh={refresh} />
+            <Live
+              path={path}
+              refresh={refresh}
+              slotRequeued={slot.requeue_count > 0}
+            />
           )}
         </section>
       )}
@@ -118,7 +137,64 @@ export default function Student({ user, id, path }) {
   );
 }
 
-function Live({ path, refresh }) {
+function liveAnnouncement(data) {
+  const parts = ["Status " + data.slot.status.replaceAll("_", " ")];
+  if (data.position != null) parts.push("Position " + data.position);
+  parts.push(
+    data.estimated_start
+      ? "Estimated start " + date(data.estimated_start)
+      : "Estimated start unavailable",
+  );
+  if (data.slot_in_progress)
+    parts.push(
+      "Viva in progress, projected end " + date(data.current_projected_end),
+    );
+  if (data.on_break) parts.push("On break until " + date(data.break_ends_at));
+  else if (data.break_status === "pending")
+    parts.push(
+      "Break pending, projected end " + date(data.pending_break_ends_at),
+    );
+  if (data.slot.requeue_count > 0) parts.push("Slot re-queued");
+  return parts.join(". ") + ".";
+}
+
+function Requeued({ count }) {
+  const times = count === 1 ? "time" : "times";
+  return (
+    <span
+      className="badge"
+      title={`Re-queued ${count} ${times}`}
+      aria-label={`Re-queued ${count} ${times}`}
+    >
+      Re-queued
+    </span>
+  );
+}
+
+function NoShowWatch({ path, onReinstated, onClosed }) {
+  const { data, notice } = useRead(path + "/me/live", 5000, onClosed);
+  const notified = useRef(false);
+  useEffect(() => {
+    if (!data) return;
+    if (data.slot.status === "no_show") {
+      notified.current = false;
+      return;
+    }
+    if (notified.current) return;
+    notified.current = true;
+    onReinstated();
+  }, [data, onReinstated]);
+  return (
+    <>
+      {notice}
+      {data?.slot.status === "no_show" && (
+        <p>Watching for staff to reinstate your Slot.</p>
+      )}
+    </>
+  );
+}
+
+function Live({ path, refresh, slotRequeued }) {
   const {
     data,
     notice,
@@ -126,13 +202,19 @@ function Live({ path, refresh }) {
   } = useRead(path + "/me/live", 5000, refresh);
   useEffect(() => {
     if (data?.slot.status === "completed") refresh();
-  }, [data?.slot.status]);
+  }, [data?.slot.status, refresh]);
   return (
     <>
       {notice}
+      <p className="sr-only" aria-live="polite" aria-atomic="true">
+        {data ? liveAnnouncement(data) : ""}
+      </p>
       {data && (
         <>
           <Status value={data.slot.status} />
+          {data.slot.requeue_count > 0 && !slotRequeued && (
+            <Requeued count={data.slot.requeue_count} />
+          )}
           <p>
             {data.slot_in_progress
               ? "Viva in progress · projected end " +
@@ -170,8 +252,16 @@ function Live({ path, refresh }) {
   );
 }
 
-function Result({ path }) {
-  const { data, notice } = useRead(path + "/me/evaluation");
+function Result({ path, version }) {
+  const { data, notice, refresh: reload } = useRead(
+    path + "/me/evaluation",
+  );
+  const seenVersion = useRef(version);
+  useEffect(() => {
+    if (seenVersion.current === version) return;
+    seenVersion.current = version;
+    reload();
+  }, [version, reload]);
   return (
     <>
       {notice}
