@@ -6,11 +6,12 @@ export function useRead(path, interval = 0) {
   const [error, setError] = useState("");
   const [version, setVersion] = useState(0);
   useEffect(() => {
+    const controller = new AbortController();
     let stopped = false,
       timer;
     async function read() {
       try {
-        const result = await api(path);
+        const result = await api(path, "GET", undefined, controller.signal);
         if (!stopped) {
           setData(result);
           setError("");
@@ -23,6 +24,7 @@ export function useRead(path, interval = 0) {
     if (path) read();
     return () => {
       stopped = true;
+      controller.abort();
       clearTimeout(timer);
     };
   }, [path, interval, version]);

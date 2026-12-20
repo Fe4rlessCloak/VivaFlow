@@ -1,4 +1,4 @@
-export async function api(path, method = "GET", body) {
+export async function api(path, method = "GET", body, signal) {
   const token = sessionStorage.getItem("vf.token");
   const headers = {};
   if (token) headers.Authorization = "Bearer " + token;
@@ -6,7 +6,7 @@ export async function api(path, method = "GET", body) {
     headers["Content-Type"] = "application/json";
     body = JSON.stringify(body);
   }
-  const response = await fetch("/api/v1" + path, { method, headers, body });
+  const response = await fetch("/api/v1" + path, { method, headers, body, signal });
   if (response.status === 204) return null;
   if (response.ok && response.headers.get("content-type")?.includes("text/csv"))
     return response.blob();
