@@ -1,7 +1,7 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { api } from "./api";
 
-export function useRead(path, interval = 0) {
+export function useRead(path, interval = 0, onClosed) {
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
   const [version, setVersion] = useState(0);
@@ -17,6 +17,12 @@ export function useRead(path, interval = 0) {
           setError("");
         }
       } catch (e) {
+        if (!stopped && e.code === "session_not_active" && onClosed) {
+          setData(null);
+          setError(e.message);
+          onClosed();
+          return;
+        }
         if (!stopped) setError(e.message);
       }
       if (!stopped && interval) timer = setTimeout(read, interval);
@@ -27,8 +33,8 @@ export function useRead(path, interval = 0) {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [path, interval, version]);
-  const refresh = () => setVersion((v) => v + 1);
+  }, [path, interval, version, onClosed]);
+  const refresh = useCallback(() => setVersion((v) => v + 1), []);
   const notice = error ? (
     <p role="alert">
       {error} <button onClick={refresh}>Retry</button>

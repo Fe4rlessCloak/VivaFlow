@@ -1,11 +1,11 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { api, date, optional } from "./api";
 import { Form, Status, useRead } from "./ui";
 
 export default function Student({ user, id, path }) {
   const [state, setState] = useState({});
   const [version, setVersion] = useState(0);
-  const refresh = () => setVersion((v) => v + 1);
+  const refresh = useCallback(() => setVersion((v) => v + 1), []);
   const key = "vf.slots." + user.id;
   function save(title) {
     const saved = JSON.parse(localStorage.getItem(key) || "{}");
@@ -119,7 +119,11 @@ export default function Student({ user, id, path }) {
 }
 
 function Live({ path, refresh }) {
-  const { data, notice, refresh: reload } = useRead(path + "/me/live", 5000);
+  const {
+    data,
+    notice,
+    refresh: reload,
+  } = useRead(path + "/me/live", 5000, refresh);
   useEffect(() => {
     if (data?.slot.status === "completed") refresh();
   }, [data?.slot.status]);

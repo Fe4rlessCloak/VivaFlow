@@ -342,7 +342,14 @@ export default function Staff({ user, path, id }) {
       )}
       {s.status === "active" &&
         s.lanes.map((l) => (
-          <Queue key={l.id} lane={l} path={path} session={s} owner={owner} />
+          <Queue
+            key={l.id}
+            lane={l}
+            path={path}
+            session={s}
+            owner={owner}
+            onClosed={refresh}
+          />
         ))}
       {s.status === "completed" &&
         s.slots

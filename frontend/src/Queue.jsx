@@ -3,9 +3,9 @@ import { api, date, optional } from "./api";
 import { Field, Form, Status, useRead } from "./ui";
 import { History } from "./Reports";
 
-export default function Queue({ lane, path, session, owner }) {
+export default function Queue({ lane, path, session, owner, onClosed }) {
   const url = path + "/lanes/" + lane.id;
-  const { data: q, notice, refresh } = useRead(url + "/queue", 5000);
+  const { data: q, notice, refresh } = useRead(url + "/queue", 5000, onClosed);
   const key = "vf.break." + url;
   const [breakId, setBreakId] = useState(localStorage.getItem(key));
   async function post(route, body) {
@@ -217,7 +217,7 @@ function Scores({ url, session, done, owner, refresh }) {
         </>
       )}
       {(!done || owner) && (
-        <Form run={submit} key={record?.updated_at}>
+        <Form run={submit}>
           <div className="fields">
             {session.rubric_criteria.map((c) => (
               <Field
