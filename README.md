@@ -1,14 +1,16 @@
-# VivaFlow Backend
+# VivaFlow
 
-FastAPI + PostgreSQL backend for **VivaFlow**: authentication and RBAC, Evaluation
-Session configuration and lifecycle, parallel TA Lanes with deterministic Slot
-generation, student self-booking and Auto-assign, live queue transitions with a
-Hybrid Ripple ETA engine, scheduled and live Breaks, lazy No-show sweep with one
-bounded Re-queue, rubric scoring, Late Penalty from a staff CSV Submission Import,
-immutable audit trails, instructor analytics, the TA Consistency View, and CSV grade
-export.
+**VivaFlow** is a full-stack lab-viva workflow app: a React + Tailwind frontend with
+separate Instructor, TA, and Student portals backed by a FastAPI + PostgreSQL API.
+The backend provides authentication and RBAC, Evaluation Session configuration and
+lifecycle, parallel TA Lanes with deterministic Slot generation, student self-booking
+and Auto-assign, live queue transitions with a Hybrid Ripple ETA engine, scheduled
+and live Breaks, lazy No-show sweep with one bounded Re-queue, rubric scoring, Late
+Penalty from a staff CSV Submission Import, immutable audit trails, instructor
+analytics, the TA Consistency View, and CSV grade export.
 
 Related documents:
+- [Frontend viva guide](frontend/VIVA_GUIDE.md) — frontend implementation notes, demo sequence, likely questions
 - [ER diagram](docs/er-diagram.md) — matches the implemented SQLAlchemy models / Alembic migrations
 - [Design justification note](docs/design-justification.md) — decisions and trade-offs linked to ADRs/prototype
 - [Plain-language project notes](docs/viva-notes.md) — plain-language guide, likely questions, build status
@@ -23,6 +25,7 @@ Related documents:
 - **Python 3.11+** (3.13 is what the project was developed and tested with)
 - [`uv`](https://docs.astral.sh/uv/) for dependency management and virtualenvs
 - **PostgreSQL 16** running locally, or Docker for the provided container command
+- **Node.js** (tested with 26.15.1) for the React frontend in `frontend/`
 
 ### 1. Start PostgreSQL
 
@@ -97,6 +100,22 @@ curl -s -X POST http://127.0.0.1:8000/api/v1/auth/login \
   -d '{"email":"instructor@vivaflow.dev","password":"instructor123"}'
 ```
 
+### 6. Start the frontend
+
+With the API running, open another terminal at the repository root and start the React
+portal:
+
+```bash
+cd frontend
+npm ci
+npm run dev
+```
+
+On Windows use `npm.cmd` instead of `npm`. Open the URL printed by Vite, normally
+http://localhost:5173. The dev server forwards `/api` to FastAPI at 127.0.0.1:8000, so
+no frontend environment variables are required. For deployment, route `/api` to
+FastAPI and send other browser routes to `index.html`.
+
 ### Environment variables
 
 Settings are loaded by `app/core/config.py` from `.env` and process environment.
@@ -155,7 +174,9 @@ uv run python -m app.cli provision \
 ### Demo accounts (development only)
 
 `seed-demo` creates 1 instructor, 3 TAs, and 25 students. All passwords are
-dev-only defaults and must not be reused outside local demos.
+dev-only defaults and must not be reused outside local demos. The frontend browser
+scripts read these rows locally through `frontend/demo.mjs`; no password or token
+belongs in the browser bundle.
 
 | Role | Name | Email | Password | Registration number |
 |---|---|---|---|---|
@@ -197,6 +218,8 @@ The account service (`app/services/accounts.py`) and demo seed service
 
 ## Tests
 
+### Backend tests
+
 Create the dedicated test database once (pytest drops and recreates its `public`
 schema, then runs Alembic to `head`):
 
@@ -220,6 +243,24 @@ database:
 **Warning:** the test harness wipes the database named in `TEST_DATABASE_URL`; never
 point it at a database you care about. If `TEST_DATABASE_URL` is unset, it defaults
 to `vivaflow_t2`, so always pass a dedicated database name explicitly.
+
+### Frontend verification
+
+From `frontend/`, run `npm test` for the Fetch helper tests and `npm run build` for
+the production bundle (use `npm.cmd` on Windows).
+
+Run `node smoke.mjs` with a fresh open `seed-demo` dataset, FastAPI running, port 5192
+free, and Edge installed. Set `BROWSER_CHANNEL` to `chrome` for Google Chrome. The
+browser check signs in as the three demo roles, visits their first Evaluation Session,
+reloads, checks profile, and signs out. A separate intercepted browser flow simulates
+booking through grading. Use a disposable demo database for demonstrations; reading an
+active queue can trigger the backend No-show sweep.
+
+For the real write test run `node integration.mjs` from `frontend/` with port 5193
+free. This creates a new local Evaluation Session on every run and uses the seeded
+users. It changes only that new Evaluation Session and its related records. Successful
+runs leave a completed record. Interrupted runs can leave test records in an earlier
+state. Do not run it against a shared production environment.
 
 ---
 
@@ -266,7 +307,34 @@ app/
 alembic/versions/         Migrations 0001–0010
 docs/                     Proposal, ADRs, ER diagram, design justification, viva notes
 tests/                    pytest HTTP-seam suite against real PostgreSQL
+frontend/
+  index.html, vite.config.js  Vite + React + Tailwind entry/config and `/api` dev proxy
+  src/main.jsx            Registration, login, user profile, role routes and Evaluation Session lists
+  src/api.js, ui.jsx      Authenticated Fetch, error handling, polling, forms and status labels
+  src/Staff.jsx           Scheduling, weighted rubric CRUD, Lanes, scheduled Breaks, lifecycle actions, assignments and CSV imports
+  src/Student.jsx         Booking, cancellation, Check-in, live ETA and private results
+  src/Queue.jsx           Live Lane controls, overrides, Breaks, grading, draft notes and corrections
+  src/Reports.jsx         Score, duration, penalty and TA charts, consistency, history and grade CSV
+  src/style.css           Tailwind styles
+  test/, smoke.mjs, integration.mjs, demo.mjs  Fetch tests, browser checks, live integration exercise and demo-table lookup
+  VIVA_GUIDE.md           Frontend viva notes, questions and presentation sequence
 ```
+
+### Frontend portals and limits
+
+The React + Tailwind frontend implements all three role portals: authentication and
+role routing, instructor scheduling/rubric/Lanes/Breaks/lifecycle/assignments/imports,
+student booking/Check-in/live ETA/results, TA live queue controls/overrides/grading,
+and instructor reports/consistency views/CSV export. See the
+[frontend viva guide](frontend/VIVA_GUIDE.md) for design decisions, likely questions
+and the presentation sequence.
+
+Known limits: the backend lists only open Evaluation Sessions to students — use My
+Slots or the ID for active and completed work. TA lookup requires a profile ID. A live
+Break created elsewhere requires its numeric ID to end early. Scheduled Break
+creation supports the after-Slot format. History and directory results show the first
+API page. Refresh after lifecycle changes and use Update reports for the latest
+statistics.
 
 ---
 
@@ -473,7 +541,9 @@ Analytics/export return `409 analytics_not_available` / `409 export_not_availabl
 while the Evaluation Session is `draft` or `open`, `403` for non-instructors, and
 `404` for unowned Evaluation Sessions.
 
-### Suggested frontend flows
+### Frontend flows
+
+The React portals follow these API flows:
 
 1. **Auth:** `POST /auth/register` or `/auth/login`, store the bearer token, call
    `GET /auth/me` to bootstrap the portal for the user's role.
