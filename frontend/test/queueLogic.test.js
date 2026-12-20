@@ -194,6 +194,41 @@ test("buildCorrectionPayload handles feedback changes and clearing", () => {
   );
 });
 
+test("buildCorrectionPayload rejects raw out-of-range scores even alongside other changes", () => {
+  const fields = fieldsFromRecord(
+    { ...saved, penalty_percent: 0 },
+    criteria,
+  );
+  fields.reason = "Range check";
+  fields.feedback_notes = "Changed feedback";
+  fields[4] = "10.001";
+  assert.throws(
+    () =>
+      buildCorrectionPayload(
+        fields,
+        { ...saved, penalty_percent: 0 },
+        criteria,
+      ),
+    /Score for "Code" must be between 0 and 10\./,
+  );
+  const zeroSaved = {
+    ...saved,
+    penalty_percent: 0,
+    criterion_scores: [
+      { criterion_id: 4, awarded_score: 0 },
+      { criterion_id: 5, awarded_score: 7 },
+    ],
+  };
+  const negative = fieldsFromRecord(zeroSaved, criteria);
+  negative.reason = "Negative score";
+  negative.feedback_notes = "Changed feedback";
+  negative[4] = "-0.001";
+  assert.throws(
+    () => buildCorrectionPayload(negative, zeroSaved, criteria),
+    /Score for "Code" must be between 0 and 10\./,
+  );
+});
+
 test("buildCorrectionPayload validates penalty overrides", () => {
   const base = fieldsFromRecord(saved, criteria);
   base.reason = "Penalty override";

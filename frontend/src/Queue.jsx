@@ -51,9 +51,13 @@ export default function Queue({ lane, path, session, owner, onClosed }) {
       ignoreInactiveSnapshot.current -= 1;
       return;
     }
-    rememberBreak(key, null);
+    // Only clear the stored ID if it is still the one this component
+    // remembered; another tab may have posted a new Break in the meantime.
+    if (breakId !== null && readRememberedBreak(key) === breakId) {
+      rememberBreak(key, null);
+    }
     setBreakId(null);
-  }, [q, key]);
+  }, [q, key, breakId]);
   async function post(route, body) {
     try {
       return await api(route, "POST", body);
@@ -140,7 +144,7 @@ export default function Queue({ lane, path, session, owner, onClosed }) {
           <>
             <p>
               {breakId
-                ? `Remembered Live Break ID on this browser: #${breakId} (not verified by the server). Enter the Live Break ID to end or cancel it.`
+                ? `Remembered Live Break ID on this browser: #${breakId}. The server checks this ID when you submit.`
                 : "Enter the Live Break ID to end or cancel it."}
             </p>
             <Form

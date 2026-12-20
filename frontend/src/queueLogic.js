@@ -143,6 +143,15 @@ export function buildCorrectionPayload(
     if (Number.isNaN(value)) {
       throw Error(`Enter a valid numeric score for "${criterion.title}".`);
     }
+    const maximum = Number(criterion.max_score);
+    if (
+      value < 0 ||
+      (Number.isFinite(maximum) && value > maximum)
+    ) {
+      throw Error(
+        `Score for "${criterion.title}" must be between 0 and ${criterion.max_score}.`,
+      );
+    }
     if (
       baseline === undefined ||
       baseline === null ||
