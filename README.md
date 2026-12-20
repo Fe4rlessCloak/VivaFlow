@@ -246,8 +246,9 @@ to `vivaflow_t2`, so always pass a dedicated database name explicitly.
 
 ### Frontend verification
 
-From `frontend/`, run `npm test` for the Node unit tests (queue payload builders,
-scheduled-Break intervals, Fetch/API error details and demo-table parsing) and
+From `frontend/`, run `npm test` for the Node unit tests (queue payload builders and
+correction rounding/diffing, scheduled-Break intervals, validated saved-Slot shortcut
+storage, Fetch/API error details and demo-table parsing) and
 `npm run build` for the production bundle (use `npm.cmd` on Windows).
 
 Run `node smoke.mjs` with a fresh open `seed-demo` dataset, FastAPI running, port 5192
@@ -255,9 +256,11 @@ free, and Edge installed. Set `BROWSER_CHANNEL` to `chrome` for Google Chrome. T
 browser check signs in as the three demo roles, visits their first Evaluation Session,
 reloads, checks profile, and signs out. Separate intercepted browser flows use strict
 mocks (unexpected API routes/methods or browser page errors fail the run) to simulate
-booking through grading, failed polling with Retry, No-show reinstatement polling and
-corrected-result refresh. Use a disposable demo database for demonstrations; reading an
-active queue can trigger the backend No-show sweep.
+booking through grading, failed Live and Lane queue polling with Retry (preserving an
+unsaved grading draft and its form across a failed queue poll), No-show reinstatement
+polling, and corrected-result refresh discovered through Find my Slot. Use a disposable
+demo database for demonstrations; reading an active queue can trigger the backend
+No-show sweep.
 
 For the real write test run `node integration.mjs` from `frontend/` with port 5193
 free. This creates a new local Evaluation Session on every run and uses the seeded
@@ -316,6 +319,7 @@ frontend/
   index.html, vite.config.js  Vite + React + Tailwind entry/config and `/api` dev proxy
   src/main.jsx            Registration, login, user profile, role routes and Evaluation Session lists
   src/api.js, ui.jsx      Authenticated Fetch, error handling, polling, forms and status labels
+  src/storage.js          Validated browser-local saved-Slot shortcut storage
   src/Staff.jsx           Scheduling, weighted rubric CRUD, Lanes, scheduled Breaks, lifecycle actions, assignments and CSV imports
   src/Student.jsx         Booking, cancellation, Check-in, live ETA and private results
   src/Queue.jsx           Live Lane controls, overrides, Breaks, grading, draft notes and corrections
@@ -338,8 +342,10 @@ and the presentation sequence.
 Known limits: the backend lists only open Evaluation Sessions to students — use My
 Slots or the ID for active and completed work. TA lookup requires a profile ID. The
 posting browser remembers a live Break ID in browser local storage for that Lane and
-prefills the End/Cancel form; the server does not verify it, and another browser needs
-the numeric ID to end it early. Scheduled Break creation in the UI supports the
+prefills the End/Cancel form. Queue reads do not expose the live Break ID, so the UI
+cannot confirm the remembered ID; the server validates the supplied ID (that Lane's
+pending/active live Break) when End/Cancel is submitted, and another browser needs the
+numeric ID to end it early. Scheduled Break creation in the UI supports the
 after-Slot format; advanced draft operations (criterion reorder, draft delete, Lane TA
 reassignment, clock-window Break creation and scheduled Break editing) remain API-only.
 History is paginated; the student directory shows the first API page. Refresh after

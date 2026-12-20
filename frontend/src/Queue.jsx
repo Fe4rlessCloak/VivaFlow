@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { api, date, optional } from "./api";
 import { Field, Form, Status, useRead } from "./ui";
 import { History } from "./Reports";
@@ -36,6 +36,24 @@ export default function Queue({ lane, path, session, owner, onClosed }) {
   const { data: q, notice, refresh } = useRead(url + "/queue", 5000, onClosed);
   const key = "vf.break." + url;
   const [breakId, setBreakId] = useState(() => readRememberedBreak(key));
+  const ignoreInactiveSnapshot = useRef(0);
+  const seenSnapshot = useRef(null);
+  useEffect(() => {
+    if (!q || seenSnapshot.current === q) return;
+    seenSnapshot.current = q;
+    const hasLiveBreak =
+      ["active", "pending"].includes(q.break_status) || q.on_break;
+    if (hasLiveBreak) {
+      ignoreInactiveSnapshot.current = 0;
+      return;
+    }
+    if (ignoreInactiveSnapshot.current > 0) {
+      ignoreInactiveSnapshot.current -= 1;
+      return;
+    }
+    rememberBreak(key, null);
+    setBreakId(null);
+  }, [q, key]);
   async function post(route, body) {
     try {
       return await api(route, "POST", body);
@@ -134,6 +152,7 @@ export default function Queue({ lane, path, session, owner, onClosed }) {
                     id +
                     (q.break_status === "active" ? "/end" : "/cancel"),
                 );
+                ignoreInactiveSnapshot.current = 0;
                 rememberBreak(key, null);
                 setBreakId(null);
                 return result;
@@ -159,6 +178,7 @@ export default function Queue({ lane, path, session, owner, onClosed }) {
             run={async (body) => {
               const result = await post(url + "/live-breaks", body);
               if (result?.id !== undefined && result?.id !== null) {
+                ignoreInactiveSnapshot.current = 1;
                 rememberBreak(key, result.id);
                 setBreakId(String(result.id));
               }

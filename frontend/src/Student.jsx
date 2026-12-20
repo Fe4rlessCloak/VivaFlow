@@ -1,19 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { api, date, optional } from "./api";
+import { readSavedSlots, saveSlotShortcut } from "./storage";
 import { Form, Status, useRead } from "./ui";
-
-function readSavedSlots(key) {
-  try {
-    const stored = localStorage.getItem(key);
-    if (!stored) return {};
-    const parsed = JSON.parse(stored);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? parsed
-      : {};
-  } catch {
-    return {};
-  }
-}
 
 export default function Student({ user, id, path }) {
   const [state, setState] = useState({});
@@ -26,14 +14,7 @@ export default function Student({ user, id, path }) {
   const handleLiveClosed = useCallback(() => setLiveClosed(true), []);
   const key = "vf.slots." + user.id;
   function save(title) {
-    const saved = readSavedSlots(key);
-    if (title) saved[id] = title;
-    else delete saved[id];
-    try {
-      localStorage.setItem(key, JSON.stringify(saved));
-    } catch {
-      // localStorage is an optional shortcut; the server stays authoritative.
-    }
+    saveSlotShortcut(key, id, title);
   }
   useEffect(() => {
     let cancelled = false;

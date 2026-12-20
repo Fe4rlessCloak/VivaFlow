@@ -11,6 +11,7 @@ import {
   useParams,
 } from "react-router-dom";
 import { api, date } from "./api";
+import { readSavedSlots } from "./storage";
 import { Form, Field, useRead, Status } from "./ui";
 import Student from "./Student";
 import Staff, { Setup } from "./Staff";
@@ -107,16 +108,7 @@ function Home({ user, base }) {
   );
   const navigate = useNavigate();
   const student = user.role === "student";
-  let saved = {};
-  try {
-    const parsed = JSON.parse(
-      localStorage.getItem("vf.slots." + user.id) || "{}",
-    );
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
-      saved = parsed;
-  } catch {
-    saved = {};
-  }
+  const saved = readSavedSlots("vf.slots." + user.id);
   return (
     <>
       <div className="row">

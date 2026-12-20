@@ -7,19 +7,31 @@ export function useRead(path, interval = 0, onClosed) {
   useEffect(() => {
     const controller = new AbortController();
     let stopped = false,
-      timer;
+      timer,
+      closed = false;
     async function read() {
       try {
         const result = await api(path, "GET", undefined, controller.signal);
         if (!stopped) setState({ path, data: result, error: "" });
       } catch (e) {
         if (stopped) return;
-        if (e.code === "session_not_active" && onClosed) {
-          setState({ path, data: null, error: e.message });
-          onClosed();
-          return;
+        const message = e.message || "Request failed.";
+        if (e.code === "session_not_active") {
+          setState({ path, data: null, error: message });
+          if (onClosed) {
+            if (!closed) {
+              closed = true;
+              onClosed();
+            }
+            return;
+          }
+        } else {
+          setState((current) => ({
+            path,
+            data: current.path === path ? current.data : null,
+            error: message,
+          }));
         }
-        setState({ path, data: null, error: e.message || "Request failed." });
       }
       if (!stopped && interval) timer = setTimeout(read, interval);
     }

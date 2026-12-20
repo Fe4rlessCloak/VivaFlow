@@ -62,6 +62,15 @@ async function queueArticle(page, registrationNumber) {
   await article.waitFor();
   return article;
 }
+function badgeWithExactText(scope, className, text) {
+  const escaped = text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return scope
+    .locator(".badge." + className)
+    .filter({ hasText: new RegExp("^" + escaped + "$") });
+}
+function statusBadge(scope, status) {
+  return badgeWithExactText(scope, status, status.replaceAll("_", " "));
+}
 async function overrideSlot(
   page,
   registrationNumber,
@@ -227,8 +236,48 @@ try {
           "\n",
       ),
     });
+  const uploadResponse = owner.waitForResponse(
+    (r) =>
+      r.request().method() === "POST" &&
+      new URL(r.url()).pathname.endsWith(base + "/submission-imports"),
+  );
   await click(owner, "Upload CSV");
-  await owner.getByText(/1 of 1 applied/).waitFor();
+  const uploaded = await uploadResponse;
+  assert.ok(
+    uploaded.ok(),
+    `Upload failed with ${uploaded.status()}: ${await uploaded.text()}`,
+  );
+  const uploadRecord = await uploaded.json();
+  assert.equal(uploadRecord.summary.total, 1);
+  assert.equal(uploadRecord.summary.applied, 1);
+  assert.equal(uploadRecord.rows.length, 1);
+  assert.equal(uploadRecord.rows[0].reg_no, profile.registration_number);
+  assert.equal(uploadRecord.rows[0].outcome, "applied");
+  const importsDetails = await detailsBySummary(owner, "Submission Imports");
+  const latestUpload = importsDetails
+    .locator("h2")
+    .filter({ hasText: /^Latest upload$/ })
+    .locator("xpath=..");
+  await latestUpload
+    .locator("summary")
+    .filter({ hasText: /1 of 1 applied/ })
+    .waitFor();
+  await latestUpload.getByText(profile.registration_number).waitFor();
+  // History remounts and lists the uploaded import alongside Latest upload.
+  await importsDetails
+    .locator("summary")
+    .filter({ hasText: /1 of 1 applied/ })
+    .nth(1)
+    .waitFor();
+  const imports = await request(owner, base + "/submission-imports");
+  const listedImport = imports.find((item) => item.id === uploadRecord.id);
+  assert.ok(
+    listedImport,
+    "Uploaded Submission Import missing from history list",
+  );
+  assert.equal(listedImport.summary.applied, 1);
+  assert.equal(listedImport.rows[0].reg_no, profile.registration_number);
+  assert.equal(listedImport.rows[0].outcome, "applied");
   await click(owner, "Start Evaluation Session");
   await visible(owner, "Complete Evaluation Session");
   await student.reload();
@@ -247,7 +296,7 @@ try {
     "no-show",
     "Integration no-show",
   );
-  await autoArticle.locator(".badge.no_show").waitFor();
+  await statusBadge(autoArticle, "no_show").waitFor();
   assert.equal((await slotState(autoAssignedSlotId)).status, "no_show");
   await overrideSlot(
     ta,
@@ -259,8 +308,9 @@ try {
   const peerArticle = await queueArticle(ta, peer.registration_number);
   await peerArticle
     .locator(".badge.waiting")
-    .filter({ hasText: "Re-queued" })
+    .filter({ hasText: /^Re-queued(?: ×\d+)?$/ })
     .waitFor();
+  await statusBadge(peerArticle, "waiting").waitFor();
   let peerSlot = await slotState(second.id);
   assert.equal(peerSlot.status, "waiting");
   assert.equal(peerSlot.requeue_count, 1);
@@ -271,7 +321,7 @@ try {
     "no-show",
     "Local integration no-show 1",
   );
-  await peerArticle.locator(".badge.no_show").waitFor();
+  await statusBadge(peerArticle, "no_show").waitFor();
   assert.equal((await slotState(second.id)).status, "no_show");
   await overrideSlot(
     ta,
@@ -280,7 +330,7 @@ try {
     "reinstate",
     "Local integration reinstate",
   );
-  await peerArticle.locator(".badge.waiting").waitFor();
+  await statusBadge(peerArticle, "waiting").waitFor();
   assert.equal((await slotState(second.id)).status, "waiting");
   await overrideSlot(
     ta,
@@ -289,7 +339,7 @@ try {
     "no-show",
     "Local integration no-show 2",
   );
-  await peerArticle.locator(".badge.no_show").waitFor();
+  await statusBadge(peerArticle, "no_show").waitFor();
   assert.equal((await slotState(second.id)).status, "no_show");
   const live = () => request(student, base + "/me/live");
   const before = await live();
@@ -376,7 +426,7 @@ try {
   await click(owner, "Refresh");
   await ownerReloaded;
   const ownerArticle = await queueArticle(owner, profile.registration_number);
-  await ownerArticle.locator(".badge.completed").waitFor();
+  await statusBadge(ownerArticle, "completed").waitFor();
   const evaluationDetails = await detailsBySummary(ownerArticle, "Evaluation");
   const correctionForm = evaluationDetails
     .locator("form")
@@ -468,7 +518,7 @@ try {
   );
   await click(owner, "Complete Evaluation Session");
   assert.ok((await finished).ok());
-  await owner.locator("main > .row .badge.completed").waitFor();
+  await statusBadge(owner.locator("main > .row"), "completed").waitFor();
   assert.equal((await request(owner, base)).status, "completed");
   assert.deepEqual(errors, []);
   console.log(

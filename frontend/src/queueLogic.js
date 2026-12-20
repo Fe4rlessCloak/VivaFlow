@@ -22,6 +22,45 @@ function parseScore(value) {
   return Number.isFinite(number) ? number : NaN;
 }
 
+function roundToHundredths(value) {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return null;
+  } else if (typeof value !== "string") {
+    return null;
+  }
+  const text = (typeof value === "string" ? value : String(value)).trim();
+  if (text === "") return null;
+  const match =
+    /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(text);
+  if (!match) return null;
+  const negative = match[1] === "-";
+  const integer = match[2] ?? "0";
+  const fraction = match[3] ?? match[4] ?? "";
+  const exponent = match[5] ? Number(match[5]) : 0;
+  if (!Number.isSafeInteger(exponent)) return null;
+  const digits = BigInt(integer + fraction);
+  const shift = exponent - fraction.length + 2;
+  let cents;
+  if (shift >= 0) {
+    cents = digits * 10n ** BigInt(shift);
+  } else {
+    const divisor = 10n ** BigInt(-shift);
+    cents = digits / divisor;
+    if ((digits % divisor) * 2n >= divisor) cents += 1n;
+  }
+  return negative && cents !== 0n ? -cents : cents;
+}
+
+function sameRoundedValue(left, right) {
+  const roundedLeft = roundToHundredths(left);
+  const roundedRight = roundToHundredths(right);
+  return (
+    roundedLeft !== null &&
+    roundedRight !== null &&
+    roundedLeft === roundedRight
+  );
+}
+
 export function fieldsFromRecord(record, criteria = []) {
   const fields = {
     feedback_notes: record?.feedback_notes ?? "",
@@ -107,7 +146,7 @@ export function buildCorrectionPayload(
     if (
       baseline === undefined ||
       baseline === null ||
-      value !== Number(baseline)
+      !sameRoundedValue(value, baseline)
     ) {
       criterion_scores.push({
         criterion_id: criterion.id,
@@ -129,7 +168,14 @@ export function buildCorrectionPayload(
     if (Number.isNaN(penalty) || penalty < 0 || penalty > 100) {
       throw Error("Penalty must be a number between 0 and 100.");
     }
-    body.penalty_percent = penalty;
+    const baselinePenalty = record?.penalty_percent;
+    if (
+      baselinePenalty === undefined ||
+      baselinePenalty === null ||
+      !sameRoundedValue(penalty, baselinePenalty)
+    ) {
+      body.penalty_percent = penalty;
+    }
   }
 
   if (criterion_scores.length > 0) body.criterion_scores = criterion_scores;

@@ -56,6 +56,7 @@ try {
   await simulatedWorkflow(browser, origin);
   await simulatedNoShowReinstate(browser, origin);
   await simulatedCorrectedResultRefresh(browser, origin);
+  await simulatedDraftSurvivesQueuePollFailure(browser, origin);
 } finally {
   await browser?.close();
   await server.close();
@@ -99,6 +100,17 @@ function installStrictMock(page, handle) {
     }
   });
   return failures;
+}
+
+// Students cannot list active/completed Evaluation Sessions; recover through
+// the visible Find my Slot form like the real Active Session flow.
+async function openStudentSessionById(page, id = "1") {
+  await page.getByText("No Evaluation Sessions on this page.").waitFor();
+  assert.equal(await page.locator(".card").count(), 0);
+  await page.getByText("My Slots", { exact: true }).waitFor();
+  await page.locator('[name="id"]').fill(String(id));
+  await clickText(page, "Find my Slot");
+  await page.waitForURL(new RegExp("/student/" + id + "$"));
 }
 
 async function simulatedWorkflow(browser, origin) {
@@ -342,7 +354,7 @@ async function simulatedNoShowReinstate(browser, origin) {
         return await send({ id: 1, role: "student", full_name: "Demo" });
       case "/sessions":
         expectMethod("GET");
-        return await send([session]);
+        return await send([]);
       case "/sessions/1":
         expectMethod("GET");
         return await missing();
@@ -359,7 +371,7 @@ async function simulatedNoShowReinstate(browser, origin) {
   });
   try {
     await signIn(page, origin, "student", demoPassword("student"));
-    await page.locator(".card").click();
+    await openStudentSessionById(page, "1");
     await page
       .getByText("Watching for staff to reinstate your Slot.")
       .waitFor();
@@ -406,7 +418,7 @@ async function simulatedCorrectedResultRefresh(browser, origin) {
         return await send({ id: 1, role: "student", full_name: "Demo" });
       case "/sessions":
         expectMethod("GET");
-        return await send([session]);
+        return await send([]);
       case "/sessions/1":
         expectMethod("GET");
         return await missing();
@@ -443,7 +455,7 @@ async function simulatedCorrectedResultRefresh(browser, origin) {
   });
   try {
     await signIn(page, origin, "student", demoPassword("student"));
-    await page.locator(".card").click();
+    await openStudentSessionById(page, "1");
     await page.getByText("72 / 100", { exact: true }).waitFor();
     corrected = true;
     await clickText(page, "Refresh");
@@ -452,6 +464,186 @@ async function simulatedCorrectedResultRefresh(browser, origin) {
     assert.deepEqual(failures, []);
     assert.deepEqual(errors, []);
     console.log("Simulated corrected result refresh passed");
+  } finally {
+    await page.close();
+  }
+}
+
+async function simulatedDraftSurvivesQueuePollFailure(browser, origin) {
+  const page = await browser.newPage();
+  page.setDefaultTimeout(12000);
+  const errors = trackPageErrors(page);
+  let failQueue = false;
+  let queueFailures = 0;
+  let savedDraft = null;
+  const slot = {
+    id: 3,
+    lane_id: 2,
+    slot_number: 1,
+    status: "in_progress",
+    scheduled_start: "2026-12-21T04:00:00Z",
+    requeue_count: 0,
+    student_id: 1,
+    student_full_name: "Demo Student",
+    student_registration_number: "FA23-BCS-101",
+  };
+  const session = {
+    id: 1,
+    title: "Practice",
+    course_code: "CSC336",
+    status: "active",
+    slot_duration_mins: 10,
+    lanes: [
+      {
+        id: 2,
+        lane_order: 1,
+        ta_id: 2,
+        ta_full_name: "Demo TA",
+        breaks: [],
+      },
+    ],
+    slots: [slot],
+    rubric_criteria: [
+      { id: 4, title: "Code", max_score: 10, weight_percent: 100 },
+    ],
+  };
+  const queue = () => ({
+    session_id: 1,
+    lane_id: 2,
+    lane_order: 1,
+    ta_id: 2,
+    ta_full_name: "Demo TA",
+    session_status: "active",
+    slot_duration_mins: 10,
+    now: new Date().toISOString(),
+    on_break: false,
+    break_ends_at: null,
+    break_status: null,
+    pending_break_ends_at: null,
+    in_progress_slot_id: 3,
+    current_projected_end: "2026-12-21T04:10:00Z",
+    next_unresolved_slot_id: null,
+    slots: [{ ...slot }],
+  });
+  const failures = installStrictMock(page, async (mock) => {
+    const { request, path, expectMethod, send, status, missing, method } = mock;
+    switch (path) {
+      case "/auth/login":
+        expectMethod("POST");
+        return await send({ access_token: "mock" });
+      case "/auth/me":
+        expectMethod("GET");
+        return await send({ id: 2, role: "ta", full_name: "Demo TA" });
+      case "/sessions":
+        expectMethod("GET");
+        return await send([session]);
+      case "/sessions/1":
+        expectMethod("GET");
+        return await send(session);
+      case "/sessions/1/lanes/2/queue":
+        expectMethod("GET");
+        if (failQueue) {
+          queueFailures += 1;
+          return await status(500, {
+            error: {
+              code: "server_error",
+              message: "Temporary queue poll failure",
+            },
+          });
+        }
+        return await send(queue());
+      case "/sessions/1/lanes/2/queue-events":
+        expectMethod("GET");
+        return await send([]);
+      case "/sessions/1/submission-imports":
+        expectMethod("GET");
+        return await send([]);
+      case "/sessions/1/slots/3/evaluation":
+        if (method === "GET") return await missing();
+        if (method === "PUT") {
+          savedDraft = request.postDataJSON();
+          return await send({
+            id: 1,
+            feedback_notes: savedDraft.feedback_notes ?? null,
+            criterion_scores: savedDraft.criterion_scores,
+          });
+        }
+        throw Error(`Unexpected mock method for ${path}: ${method}.`);
+      default:
+        throw Error(`Unexpected mock request: ${method} ${path}`);
+    }
+  });
+  try {
+    await signIn(page, origin, "ta", demoPassword("ta"));
+    await page.locator(".card").click();
+    await page.waitForURL("**/ta/1");
+    await page.locator('[name="4"]').waitFor();
+    await page.locator('[name="4"]').fill("7.5");
+    await page
+      .locator('[name="feedback_notes"]')
+      .fill("Unsaved draft across poll failure");
+    failQueue = true;
+    await page.waitForResponse((r) => {
+      const request = r.request();
+      return (
+        request.method() === "GET" &&
+        new URL(request.url()).pathname ===
+          "/api/v1/sessions/1/lanes/2/queue" &&
+        r.status() === 500
+      );
+    });
+    const alert = page
+      .getByRole("alert")
+      .filter({ hasText: "Temporary queue poll failure" });
+    await alert.waitFor();
+    await alert.getByRole("button", { name: "Retry", exact: true }).waitFor();
+    await page
+      .getByRole("button", { name: "Save draft", exact: true })
+      .waitFor();
+    assert.equal(await page.locator('[name="4"]').inputValue(), "7.5");
+    assert.equal(
+      await page.locator('[name="feedback_notes"]').inputValue(),
+      "Unsaved draft across poll failure",
+    );
+    failQueue = false;
+    const recovered = page.waitForResponse((r) => {
+      const request = r.request();
+      return (
+        request.method() === "GET" &&
+        new URL(request.url()).pathname ===
+          "/api/v1/sessions/1/lanes/2/queue" &&
+        r.ok()
+      );
+    });
+    await alert.getByRole("button", { name: "Retry", exact: true }).click();
+    await recovered;
+    await alert.waitFor({ state: "detached" });
+    assert.equal(await page.locator('[name="4"]').inputValue(), "7.5");
+    assert.equal(
+      await page.locator('[name="feedback_notes"]').inputValue(),
+      "Unsaved draft across poll failure",
+    );
+    const draftResponse = page.waitForResponse((r) => {
+      const request = r.request();
+      return (
+        request.method() === "PUT" &&
+        new URL(request.url()).pathname ===
+          "/api/v1/sessions/1/slots/3/evaluation"
+      );
+    });
+    await page.getByRole("button", { name: "Save draft", exact: true }).click();
+    assert.ok((await draftResponse).ok());
+    await page.getByText("Draft saved.", { exact: true }).waitFor();
+    assert.deepEqual(savedDraft, {
+      criterion_scores: [{ criterion_id: 4, awarded_score: 7.5 }],
+      feedback_notes: "Unsaved draft across poll failure",
+    });
+    assert.ok(queueFailures >= 1);
+    assert.deepEqual(failures, []);
+    assert.deepEqual(errors, []);
+    console.log(
+      "Simulated unsaved grading draft preserved across queue poll failure passed",
+    );
   } finally {
     await page.close();
   }

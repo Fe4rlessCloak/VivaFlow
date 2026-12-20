@@ -4,7 +4,7 @@ import { Form, useRead } from "./ui";
 
 function pageUrl(path, page, pageSize) {
   const query = new URLSearchParams({
-    limit: String(pageSize),
+    limit: String(pageSize + 1),
     offset: String((page - 1) * pageSize),
   }).toString();
   return path + (path.includes("?") ? "&" : "?") + query;
@@ -34,17 +34,18 @@ export function History({ path }) {
   const page = paging.path === path ? paging.page : 1;
   const { data, notice, refresh } = useRead(pageUrl(path, page, pageSize));
   const go = (next) => setPaging({ path, page: next });
-  const hasMore = data?.length === pageSize;
+  const rows = data?.slice(0, pageSize);
+  const hasMore = (data?.length ?? 0) > pageSize;
   return (
     <>
       <button type="button" className="light" onClick={refresh}>
         Refresh history
       </button>
       {notice}
-      {data?.length === 0 && (
+      {rows?.length === 0 && (
         <p>{page === 1 ? "No records yet." : "No records on this page."}</p>
       )}
-      {data?.map((r) =>
+      {rows?.map((r) =>
         r.summary ? (
           <ImportDetails key={r.id} record={r} />
         ) : r.field !== undefined || r.changed_at !== undefined ? (

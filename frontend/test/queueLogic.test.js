@@ -16,6 +16,7 @@ const criteria = [
 
 const saved = {
   feedback_notes: "Old feedback",
+  penalty_percent: 0,
   criterion_scores: [
     { criterion_id: 4, awarded_score: 8 },
     { criterion_id: 5, awarded_score: 7 },
@@ -200,11 +201,26 @@ test("buildCorrectionPayload validates penalty overrides", () => {
     buildCorrectionPayload({ ...base, penalty_percent: "15" }, saved, criteria),
     { reason: "Penalty override", penalty_percent: 15 },
   );
+  const penalized = { ...saved, penalty_percent: 10 };
+  const clearBase = fieldsFromRecord(penalized, criteria);
+  clearBase.reason = "Penalty override";
   assert.deepEqual(
-    buildCorrectionPayload({ ...base, penalty_percent: "0" }, saved, criteria),
+    buildCorrectionPayload(
+      { ...clearBase, penalty_percent: "0" },
+      penalized,
+      criteria,
+    ),
     { reason: "Penalty override", penalty_percent: 0 },
   );
-  for (const bad of ["-1", "101", "abc", "Infinity"]) {
+  for (const bad of [
+    "-1",
+    "101",
+    "abc",
+    "Infinity",
+    "-0.001",
+    "100.004",
+    "1e309",
+  ]) {
     assert.throws(
       () =>
         buildCorrectionPayload(
@@ -215,6 +231,98 @@ test("buildCorrectionPayload validates penalty overrides", () => {
       /Penalty must be a number between 0 and 100\./,
     );
   }
+});
+
+test("buildCorrectionPayload omits unchanged penalties and rounded no-op scores", () => {
+  const noOp = fieldsFromRecord(saved, criteria);
+  noOp.reason = "Rounded no-op";
+  noOp[4] = "8.001";
+  noOp.penalty_percent = "0";
+  assert.throws(
+    () => buildCorrectionPayload(noOp, saved, criteria),
+    /No changes to save\. Change a score, feedback note, or penalty before correcting the evaluation\./,
+  );
+
+  const mixed = fieldsFromRecord(saved, criteria);
+  mixed.reason = "Real change beside rounded no-op";
+  mixed[4] = "8.001";
+  mixed[5] = "9";
+  mixed.feedback_notes = "Updated feedback";
+  mixed.penalty_percent = "15";
+  assert.deepEqual(buildCorrectionPayload(mixed, saved, criteria), {
+    reason: "Real change beside rounded no-op",
+    feedback_notes: "Updated feedback",
+    penalty_percent: 15,
+    criterion_scores: [{ criterion_id: 5, awarded_score: 9 }],
+  });
+
+  const unchangedPenalty = { ...saved, penalty_percent: 10 };
+  const samePenalty = fieldsFromRecord(unchangedPenalty, criteria);
+  samePenalty.reason = "Same penalty";
+  samePenalty.penalty_percent = "10";
+  assert.throws(
+    () => buildCorrectionPayload(samePenalty, unchangedPenalty, criteria),
+    /No changes to save/,
+  );
+  const roundedPenalty = fieldsFromRecord(unchangedPenalty, criteria);
+  roundedPenalty.reason = "Rounded same penalty";
+  roundedPenalty.penalty_percent = "10.001";
+  assert.throws(
+    () => buildCorrectionPayload(roundedPenalty, unchangedPenalty, criteria),
+    /No changes to save/,
+  );
+});
+
+test("buildCorrectionPayload mirrors backend half-up two-decimal rounding boundaries", () => {
+  const boundaryCase = (baseline, input) => {
+    const record = {
+      feedback_notes: "",
+      penalty_percent: 0,
+      criterion_scores: [{ criterion_id: 4, awarded_score: baseline }],
+    };
+    const fields = fieldsFromRecord(record, [criteria[0]]);
+    fields.reason = "Boundary";
+    fields[4] = input;
+    return buildCorrectionPayload(fields, record, [criteria[0]]);
+  };
+  assert.throws(() => boundaryCase(1.01, "1.005"), /No changes to save/);
+  assert.deepEqual(boundaryCase(1, "1.005"), {
+    reason: "Boundary",
+    criterion_scores: [{ criterion_id: 4, awarded_score: 1.005 }],
+  });
+  assert.throws(() => boundaryCase(8.01, "8.006"), /No changes to save/);
+  assert.deepEqual(boundaryCase(8, "8.006"), {
+    reason: "Boundary",
+    criterion_scores: [{ criterion_id: 4, awarded_score: 8.006 }],
+  });
+  assert.throws(() => boundaryCase(8, "7.999"), /No changes to save/);
+  assert.deepEqual(boundaryCase(8, "8.005"), {
+    reason: "Boundary",
+    criterion_scores: [{ criterion_id: 4, awarded_score: 8.005 }],
+  });
+  assert.throws(() => boundaryCase(1, "1.004"), /No changes to save/);
+  assert.deepEqual(boundaryCase(1, "1.006"), {
+    reason: "Boundary",
+    criterion_scores: [{ criterion_id: 4, awarded_score: 1.006 }],
+  });
+});
+
+test("buildCorrectionPayload sends mixed changed criteria, feedback and penalty", () => {
+  const fields = fieldsFromRecord(saved, criteria);
+  fields.reason = "Mixed changes";
+  fields[4] = "9";
+  fields[5] = "8";
+  fields.feedback_notes = "Reviewed";
+  fields.penalty_percent = "25";
+  assert.deepEqual(buildCorrectionPayload(fields, saved, criteria), {
+    reason: "Mixed changes",
+    feedback_notes: "Reviewed",
+    penalty_percent: 25,
+    criterion_scores: [
+      { criterion_id: 4, awarded_score: 9 },
+      { criterion_id: 5, awarded_score: 8 },
+    ],
+  });
 });
 
 test("scheduledBreakIntervals resolves clock and after-slot breaks", () => {
