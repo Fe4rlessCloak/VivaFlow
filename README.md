@@ -246,21 +246,26 @@ to `vivaflow_t2`, so always pass a dedicated database name explicitly.
 
 ### Frontend verification
 
-From `frontend/`, run `npm test` for the Fetch helper tests and `npm run build` for
-the production bundle (use `npm.cmd` on Windows).
+From `frontend/`, run `npm test` for the Node unit tests (queue payload builders,
+scheduled-Break intervals, Fetch/API error details and demo-table parsing) and
+`npm run build` for the production bundle (use `npm.cmd` on Windows).
 
 Run `node smoke.mjs` with a fresh open `seed-demo` dataset, FastAPI running, port 5192
 free, and Edge installed. Set `BROWSER_CHANNEL` to `chrome` for Google Chrome. The
 browser check signs in as the three demo roles, visits their first Evaluation Session,
-reloads, checks profile, and signs out. A separate intercepted browser flow simulates
-booking through grading. Use a disposable demo database for demonstrations; reading an
+reloads, checks profile, and signs out. Separate intercepted browser flows use strict
+mocks (unexpected API routes/methods or browser page errors fail the run) to simulate
+booking through grading, failed polling with Retry, No-show reinstatement polling and
+corrected-result refresh. Use a disposable demo database for demonstrations; reading an
 active queue can trigger the backend No-show sweep.
 
 For the real write test run `node integration.mjs` from `frontend/` with port 5193
 free. This creates a new local Evaluation Session on every run and uses the seeded
-users. It changes only that new Evaluation Session and its related records. Successful
-runs leave a completed record. Interrupted runs can leave test records in an earlier
-state. Do not run it against a shared production environment.
+users. Consequential mutations (manual assignment, Auto-assign, Queue overrides, Live
+Break post/end and instructor correction) are driven through visible browser controls
+with independent API assertions. It changes only that new Evaluation Session and its
+related records. Successful runs leave a completed record. Interrupted runs can leave
+test records in an earlier state. Do not run it against a shared production environment.
 
 ---
 
@@ -314,9 +319,10 @@ frontend/
   src/Staff.jsx           Scheduling, weighted rubric CRUD, Lanes, scheduled Breaks, lifecycle actions, assignments and CSV imports
   src/Student.jsx         Booking, cancellation, Check-in, live ETA and private results
   src/Queue.jsx           Live Lane controls, overrides, Breaks, grading, draft notes and corrections
-  src/Reports.jsx         Score, duration, penalty and TA charts, consistency, history and grade CSV
+  src/queueLogic.js       Pure queue payload builders and scheduled-Break helpers
+  src/Reports.jsx         Score, duration, penalty and TA charts, consistency, paginated history and grade CSV
   src/style.css           Tailwind styles
-  test/, smoke.mjs, integration.mjs, demo.mjs  Fetch tests, browser checks, live integration exercise and demo-table lookup
+  test/, browserTestSupport.mjs, smoke.mjs, integration.mjs, demo.mjs  Node tests, shared browser/Vite/auth helpers, browser checks, live integration exercise and demo-table lookup
   VIVA_GUIDE.md           Frontend viva notes, questions and presentation sequence
 ```
 
@@ -330,11 +336,15 @@ and instructor reports/consistency views/CSV export. See the
 and the presentation sequence.
 
 Known limits: the backend lists only open Evaluation Sessions to students — use My
-Slots or the ID for active and completed work. TA lookup requires a profile ID. A live
-Break created elsewhere requires its numeric ID to end early. Scheduled Break
-creation supports the after-Slot format. History and directory results show the first
-API page. Refresh after lifecycle changes and use Update reports for the latest
-statistics.
+Slots or the ID for active and completed work. TA lookup requires a profile ID. The
+posting browser remembers a live Break ID in browser local storage for that Lane and
+prefills the End/Cancel form; the server does not verify it, and another browser needs
+the numeric ID to end it early. Scheduled Break creation in the UI supports the
+after-Slot format; advanced draft operations (criterion reorder, draft delete, Lane TA
+reassignment, clock-window Break creation and scheduled Break editing) remain API-only.
+History is paginated; the student directory shows the first API page. Refresh after
+lifecycle changes and click Update reports for the latest statistics (an ordinary
+Refresh does not refresh the independent analytics hooks).
 
 ---
 

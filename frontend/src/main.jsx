@@ -21,6 +21,10 @@ const roles = {
   ta: "Teaching assistant",
   instructor: "Instructor",
 };
+const authErrorCodes = ["token_expired", "invalid_token", "not_authenticated"];
+function isAuthFailure(error) {
+  return error?.status === 401 || authErrorCodes.includes(error?.code);
+}
 const brand = (
   <strong className="brand">
     <i aria-hidden="true">✓</i> VivaFlow
@@ -103,7 +107,16 @@ function Home({ user, base }) {
   );
   const navigate = useNavigate();
   const student = user.role === "student";
-  const saved = JSON.parse(localStorage.getItem("vf.slots." + user.id) || "{}");
+  let saved = {};
+  try {
+    const parsed = JSON.parse(
+      localStorage.getItem("vf.slots." + user.id) || "{}",
+    );
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
+      saved = parsed;
+  } catch {
+    saved = {};
+  }
   return (
     <>
       <div className="row">
@@ -196,46 +209,82 @@ function Detail({ user, base }) {
 function App() {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(!!sessionStorage.getItem("vf.token"));
+  const [loadError, setLoadError] = useState("");
   const [message, setMessage] = useState("");
   const navigate = useNavigate();
   function logout(reason = "") {
     sessionStorage.removeItem("vf.token");
     setUser(null);
+    setLoading(false);
+    setLoadError("");
     setMessage(reason);
     navigate("/login", { replace: true });
   }
   async function profile() {
     const me = await api("/auth/me");
-    if (!Object.hasOwn(roles, me.role)) throw Error("Unknown account role.");
+    if (!me || typeof me !== "object" || !Object.hasOwn(roles, me.role))
+      throw Object.assign(Error("Unknown account role."), {
+        code: "unknown_role",
+      });
     setUser(me);
     setMessage("");
+    setLoadError("");
   }
   useEffect(() => {
     const expired = () => logout("Your sign-in expired. Please sign in again.");
     window.addEventListener("expired", expired);
-    if (loading)
-      profile()
-        .catch((e) =>
-          logout(
-            e.status === 401
-              ? "Your sign-in expired. Please sign in again."
-              : e.message,
-          ),
-        )
-        .finally(() => setLoading(false));
     return () => window.removeEventListener("expired", expired);
   }, []);
+  useEffect(() => {
+    if (!loading) return;
+    let cancelled = false;
+    profile()
+      .then(() => {
+        if (!cancelled) setLoading(false);
+      })
+      .catch((e) => {
+        if (cancelled) return;
+        setLoading(false);
+        if (isAuthFailure(e)) {
+          logout("Your sign-in expired. Please sign in again.");
+        } else {
+          // Network/server failures and other non-auth issues keep the token
+          // so the user can retry loading their account without signing out.
+          setUser(null);
+          setLoadError(e?.message || "Cannot load your account.");
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [loading]);
   async function login(data) {
     const { access_token } = await api("/auth/login", "POST", data);
     sessionStorage.setItem("vf.token", access_token);
     try {
       await profile();
     } catch (e) {
-      sessionStorage.removeItem("vf.token");
+      if (sessionStorage.getItem("vf.token") === access_token)
+        sessionStorage.removeItem("vf.token");
+      setUser(null);
       throw e;
     }
   }
   if (loading) return <main>Checking your account…</main>;
+  if (!user && loadError)
+    return (
+      <main>
+        <p role="alert">{loadError}</p>
+        <button
+          onClick={() => {
+            setLoadError("");
+            setLoading(true);
+          }}
+        >
+          Retry
+        </button>
+      </main>
+    );
   if (!user)
     return (
       <Routes>

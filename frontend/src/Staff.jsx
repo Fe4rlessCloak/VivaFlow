@@ -2,7 +2,7 @@ import { useState } from "react";
 import { api, date } from "./api";
 import { Form, Field, Status, useRead } from "./ui";
 import Queue, { Evaluation } from "./Queue";
-import Reports, { History } from "./Reports";
+import Reports, { History, ImportDetails } from "./Reports";
 
 function localTime(value) {
   if (!value) return "";
@@ -222,7 +222,7 @@ function Directory() {
   );
 }
 
-function Allocation({ path, s, owner, change }) {
+function Allocation({ s, owner, change }) {
   const [report, setReport] = useState(null);
   return (
     <>
@@ -231,22 +231,35 @@ function Allocation({ path, s, owner, change }) {
         <summary>Auto-assign</summary>
         <Form
           label="Assign free Slots"
-          run={async ({ entries }) =>
+          run={async ({ entries }) => {
+            const parsed = entries
+              .split(/\r?\n/)
+              .map((line) => line.trim())
+              .filter(Boolean);
+            if (!parsed.length)
+              throw Error("Enter at least one registration number or email.");
             setReport(
-              await change("/auto-assign", "POST", {
-                entries: entries.trim().split(/\s+/),
-              }),
-            )
-          }
+              await change("/auto-assign", "POST", { entries: parsed }),
+            );
+          }}
         >
           <label>
             Registration numbers or emails, one per line
             <textarea required name="entries" />
           </label>
         </Form>
+        {report?.summary && (
+          <p>
+            {report.summary.total} entries · {report.summary.assigned}{" "}
+            assigned · {report.summary.already_booked} already booked ·{" "}
+            {report.summary.unmatched} unmatched · {report.summary.ineligible}{" "}
+            ineligible · {report.summary.invalid} invalid ·{" "}
+            {report.summary.overflow} overflow
+          </p>
+        )}
         {report?.entries.map((e) => (
           <p key={e.row_number}>
-            {e.input} · {e.message}
+            {e.input} · {e.outcome.replaceAll("_", " ")} · {e.message}
           </p>
         ))}
       </details>
@@ -385,6 +398,12 @@ export default function Staff({ user, path, id }) {
                 label="CSV header reg_no,submitted_at"
               />
             </Form>
+          )}
+          {upload && (
+            <div>
+              <h2>Latest upload</h2>
+              <ImportDetails record={upload} open />
+            </div>
           )}
           <History key={upload?.id} path={path + "/submission-imports"} />
         </details>

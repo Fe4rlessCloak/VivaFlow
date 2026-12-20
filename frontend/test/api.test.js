@@ -28,3 +28,55 @@ test("expired token triggers sign out", async () => {
   await assert.rejects(api("/auth/me"), /Expired/);
   assert.ok(expired);
 });
+test("validation error details propagate to the thrown error", async () => {
+  const details = [{ msg: "Field required" }, { msg: "Score out of range" }];
+  global.fetch = async () =>
+    Response.json(
+      {
+        error: {
+          code: "validation_error",
+          message: "Invalid request",
+          details,
+        },
+      },
+      { status: 422 },
+    );
+  await assert.rejects(api("/sessions", "POST", {}), (error) => {
+    assert.equal(error.message, "Field required Score out of range");
+    assert.equal(error.status, 422);
+    assert.equal(error.code, "validation_error");
+    assert.deepEqual(error.details, details);
+    return true;
+  });
+});
+test("object error details and fallback message are preserved", async () => {
+  const details = { break_ends_at: "2026-12-21T10:15:00Z" };
+  global.fetch = async () =>
+    Response.json(
+      {
+        error: {
+          code: "lane_on_break",
+          message: "Lane is on a Break.",
+          details,
+        },
+      },
+      { status: 409 },
+    );
+  await assert.rejects(api("/sessions/1/slots/1/start", "POST"), (error) => {
+    assert.equal(error.message, "Lane is on a Break.");
+    assert.equal(error.status, 409);
+    assert.equal(error.code, "lane_on_break");
+    assert.deepEqual(error.details, details);
+    return true;
+  });
+  global.fetch = async () => new Response("", { status: 502 });
+  await assert.rejects(api("/sessions"), (error) => {
+    assert.equal(
+      error.message,
+      "Cannot reach VivaFlow. Check the API on port 8000.",
+    );
+    assert.equal(error.status, 502);
+    assert.equal(error.code, undefined);
+    return true;
+  });
+});

@@ -24,16 +24,17 @@ export async function api(path, method = "GET", body, signal) {
     )
       window.dispatchEvent(new Event("expired"));
     const error = data?.error;
-    const details = Array.isArray(error?.details)
-      ? error.details.map((x) => x.msg).join(" ")
+    const details = error?.details;
+    const detailMessages = Array.isArray(details)
+      ? details.map((x) => x.msg).join(" ")
       : "";
     throw Object.assign(
       new Error(
-        details ||
+        detailMessages ||
           error?.message ||
           "Cannot reach VivaFlow. Check the API on port 8000.",
       ),
-      { status: response.status, code: error?.code },
+      { status: response.status, code: error?.code, details },
     );
   }
   return data;
