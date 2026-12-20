@@ -6,7 +6,12 @@ export async function api(path, method = "GET", body, signal) {
     headers["Content-Type"] = "application/json";
     body = JSON.stringify(body);
   }
-  const response = await fetch("/api/v1" + path, { method, headers, body, signal });
+  const response = await fetch("/api/v1" + path, {
+    method,
+    headers,
+    body,
+    signal,
+  });
   if (response.status === 204) return null;
   if (response.ok && response.headers.get("content-type")?.includes("text/csv"))
     return response.blob();

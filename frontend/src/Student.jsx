@@ -129,8 +129,17 @@ function Live({ path, refresh }) {
       {data && (
         <>
           <Status value={data.slot.status} />
-          <p>{data.slot_in_progress ? "Viva in progress · projected end " + date(data.current_projected_end) : "No viva in progress"}</p>
-          {data.break_status==="pending" && <p>Break pending · projected end {date(data.pending_break_ends_at)}</p>}
+          <p>
+            {data.slot_in_progress
+              ? "Viva in progress · projected end " +
+                date(data.current_projected_end)
+              : "No viva in progress"}
+          </p>
+          {data.break_status === "pending" && (
+            <p>
+              Break pending · projected end {date(data.pending_break_ends_at)}
+            </p>
+          )}
           <h2>
             Position {data.position ?? "—"} · ETA {date(data.estimated_start)}
           </h2>
